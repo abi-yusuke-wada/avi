@@ -1,0 +1,35 @@
+default_permissions = "avi-dev"
+approval_policy = "never"
+
+[permissions.avi-dev.filesystem]
+":root" = "deny"
+":minimal" = "read"
+"/nix/store" = "read"
+"~/.codex/packages" = "read"
+glob_scan_max_depth = 8
+
+[permissions.avi-dev.filesystem.":workspace_roots"]
+"." = "write"
+".git" = "write"
+".agents" = "read"
+".codex" = "read"
+".claude" = "read"
+".env" = "deny"
+"**/*.env" = "deny"
+"**/.env.*" = "deny"
+"**/secrets/**" = "deny"
+"**/.secrets/**" = "deny"
+"**/.aws/**" = "deny"
+"**/.ssh/**" = "deny"
+"**/.kube/**" = "deny"
+"**/.git-credentials" = "deny"
+"**/.netrc" = "deny"
+"**/*.pem" = "deny"
+"**/*.key" = "deny"
+"**/*.p12" = "deny"
+
+[permissions.avi-dev.network]
+enabled = false
+
+[shell_environment_policy]
+inherit = "core"

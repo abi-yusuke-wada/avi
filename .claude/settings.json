@@ -1,0 +1,49 @@
+{
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "deny": [
+      "Read(/**/*.env)",
+      "Read(/**/.env.*)",
+      "Read(/**/secrets/**)",
+      "Read(/**/.secrets/**)",
+      "Read(/**/.aws/**)",
+      "Read(/**/.ssh/**)",
+      "Read(/**/.kube/**)",
+      "Read(/**/.git-credentials)",
+      "Read(/**/.netrc)",
+      "Read(/**/*.pem)",
+      "Read(/**/*.key)",
+      "Read(/**/*.p12)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": [
+        "./.env",
+        "./secrets",
+        "./.secrets",
+        "./**/*.env",
+        "./**/.env.*",
+        "./**/secrets/**",
+        "./**/.secrets/**",
+        "./**/.aws/**",
+        "./**/.ssh/**",
+        "./**/.kube/**",
+        "./**/.git-credentials",
+        "./**/.netrc",
+        "./**/*.pem",
+        "./**/*.key",
+        "./**/*.p12",
+        "~/.aws",
+        "~/.ssh",
+        "~/.kube",
+        "~/.gnupg",
+        "~/.git-credentials",
+        "~/.netrc"
+      ]
+    }
+  }
+}

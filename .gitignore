@@ -1,0 +1,9 @@
+/.direnv/
+/artifacts/
+/avi-demo.*/
+/bin/
+/.cache/avi/
+*.env
+.env.*
+secrets/
+.secrets/
