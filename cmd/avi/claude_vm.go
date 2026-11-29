@@ -1,0 +1,215 @@
+package main
+
+import (
+	"context"
+	"debug/elf"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type claudeSession struct {
+	auth, self, binary, bwrap, stateRoot, profile, bridgeDir string
+	bwrapRuntime                                             []string
+}
+
+func newClaudeSession(ctx context.Context, auth string) (*claudeSession, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("locate Avi executable: %w", err)
+	}
+	binary, err := exec.LookPath("claude")
+	if err != nil {
+		return nil, fmt.Errorf("locate native Claude Code on PATH: %w", err)
+	}
+	binary, err = filepath.Abs(binary)
+	if err != nil {
+		return nil, err
+	}
+	native, err := elf.Open(binary)
+	if err != nil {
+		return nil, fmt.Errorf("Claude Code must be the native Linux binary for the host sandbox: %w", err)
+	}
+	native.Close()
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return nil, fmt.Errorf("locate Bubblewrap on PATH: %w", err)
+	}
+	bwrap, err = filepath.Abs(bwrap)
+	if err != nil {
+		return nil, err
+	}
+	bwrapRuntime, err := elfRuntime(ctx, bwrap)
+	if err != nil {
+		return nil, fmt.Errorf("resolve Bubblewrap runtime for Claude Code: %w", err)
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, fmt.Errorf("locate Avi configuration directory: %w", err)
+	}
+	root := filepath.Join(configDir, "avi")
+	profile := filepath.Join(root, "claude-"+auth)
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		return nil, fmt.Errorf("create host Claude profile: %w", err)
+	}
+	return &claudeSession{
+		auth: auth, self: self, binary: binary, bwrap: bwrap, bwrapRuntime: bwrapRuntime,
+		stateRoot: root, profile: profile,
+	}, nil
+}
+
+// elfRuntime lists the executable's loader and shared objects so the host
+// sandbox can expose just these files, including for Nix-built Bubblewrap.
+func elfRuntime(ctx context.Context, path string) ([]string, error) {
+	binary, err := elf.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer binary.Close()
+	for _, program := range binary.Progs {
+		if program.Type != elf.PT_INTERP {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(program.Open(), 4096))
+		if err != nil {
+			return nil, err
+		}
+		loader := strings.TrimRight(string(data), "\x00")
+		if !filepath.IsAbs(loader) || len(data) == 0 || data[len(data)-1] != 0 {
+			return nil, errors.New("invalid ELF interpreter")
+		}
+		cmd := exec.CommandContext(ctx, loader, "--list", path)
+		cmd.Env = []string{"LC_ALL=C"}
+		output, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("list shared libraries: %w", err)
+		}
+		return sharedLibraryPaths(loader, string(output)), nil
+	}
+	return nil, nil // A statically linked executable needs no runtime files.
+}
+
+func sharedLibraryPaths(loader, output string) []string {
+	paths := []string{loader}
+	seen := map[string]bool{loader: true}
+	for _, line := range strings.Split(output, "\n") {
+		if _, target, ok := strings.Cut(line, "=>"); ok {
+			line = target
+		}
+		// Loader output ends with an address in parentheses.
+		path := strings.TrimSpace(line)
+		if address := strings.LastIndex(path, " ("); address >= 0 {
+			path = path[:address]
+		}
+		if filepath.IsAbs(path) && !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func (c *claudeSession) command(ctx context.Context, args ...string) *exec.Cmd {
+	// Claude keeps its own native authentication on the host. Its mount
+	// namespace exposes only the CLI, a dedicated profile and the VM tools.
+	sandbox := []string{
+		"--unshare-all", "--share-net", "--die-with-parent",
+		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+		"--dir", "/work", "--chdir", "/work",
+		"--bind", c.profile, "/avi-home",
+		"--ro-bind", c.binary, "/avi-bin/claude",
+		"--ro-bind", c.self, "/avi-bin/avi",
+		"--ro-bind", c.bwrap, "/avi-bin/bwrap",
+	}
+	for _, path := range []string{
+		"/lib", "/lib64", "/usr/lib", "/usr/lib64",
+		"/etc/passwd", "/etc/group", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf",
+		"/etc/ssl/certs", "/etc/claude-code",
+	} {
+		sandbox = append(sandbox, "--ro-bind-try", path, path)
+	}
+	for _, path := range c.bwrapRuntime {
+		sandbox = append(sandbox, "--ro-bind", path, path)
+	}
+	if c.bridgeDir != "" {
+		sandbox = append(sandbox, "--ro-bind", c.bridgeDir, "/avi-bridge")
+	}
+	sandbox = append(sandbox, "--remount-ro", "/", "--", "/avi-bin/claude")
+	cmd := exec.CommandContext(ctx, c.bwrap, append(sandbox, args...)...)
+	cmd.Env = []string{
+		"HOME=/avi-home", "CLAUDE_CONFIG_DIR=/avi-home/config", "PATH=/avi-bin", "SHELL=/bin/false",
+		"LANG=C.UTF-8", "TERM=" + os.Getenv("TERM"), "COLORTERM=" + os.Getenv("COLORTERM"),
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1",
+	}
+	if c.auth == "api-key" {
+		cmd.Env = append(cmd.Env, "ANTHROPIC_API_KEY="+os.Getenv("ANTHROPIC_API_KEY"))
+	}
+	return cmd
+}
+
+func (c *claudeSession) authenticate(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) error {
+	if c.auth == "api-key" {
+		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) == "" {
+			return errors.New("ANTHROPIC_API_KEY is required with --auth api-key")
+		}
+		// The official interactive CLI approves a new API key before using it.
+		// This mode has a separate profile so subscription login cannot be used.
+		return nil
+	}
+	loggedIn, err := c.subscriptionStatus(ctx, stderr)
+	if err != nil || loggedIn {
+		return err
+	}
+	fmt.Fprintln(stdout, "Sign in to Claude Code in the Avi host profile. Open the printed login URL in your browser.")
+	login := c.command(ctx, "auth", "login")
+	login.Stdin, login.Stdout, login.Stderr = stdin, stdout, stderr
+	if err := login.Run(); err != nil {
+		return fmt.Errorf("sign in to Claude Code: %w", err)
+	}
+	loggedIn, err = c.subscriptionStatus(ctx, stderr)
+	if err != nil {
+		return err
+	}
+	if !loggedIn {
+		return errors.New("Claude Code did not confirm a Claude subscription login")
+	}
+	return nil
+}
+
+func (c *claudeSession) subscriptionStatus(ctx context.Context, stderr io.Writer) (bool, error) {
+	cmd := c.command(ctx, "auth", "status")
+	cmd.Stderr = stderr
+	output, err := cmd.Output()
+	if err != nil && len(output) == 0 {
+		return false, fmt.Errorf("start Claude authentication check inside the host sandbox: %w", err)
+	}
+	var status struct {
+		LoggedIn   bool   `json:"loggedIn"`
+		AuthMethod string `json:"authMethod"`
+	}
+	if decodeErr := json.Unmarshal(output, &status); decodeErr != nil {
+		return false, fmt.Errorf("read Claude authentication status inside the host sandbox: %w", errors.Join(err, decodeErr))
+	}
+	return err == nil && status.LoggedIn && status.AuthMethod == "claude.ai", nil
+}
+
+func (c *claudeSession) chat(ctx context.Context, prompt string, stdin io.Reader, stdout, stderr io.Writer) error {
+	const config = `{"mcpServers":{"avi":{"type":"stdio","command":"/avi-bin/avi","args":["vm-mcp","/avi-bridge/tools.sock"],"alwaysLoad":true}}}`
+	const settings = `{"disableClaudeAiConnectors":true,"disableAllHooks":true,"permissions":{"deny":["Bash"]}}`
+	const instructions = "The repository and its tools are in the Avi VM. Use mcp__avi__run for all repository reads, edits, Nix package additions, and tests. Start by checking for repository instructions such as CLAUDE.md and AGENTS.md. Avi saves a patch when the session ends."
+	cmd := c.command(ctx,
+		"--restricted", "--tools", "", "--strict-mcp-config", "--mcp-config", config,
+		"--settings", settings, "--allowedTools", "mcp__avi__run",
+		"--append-system-prompt", instructions, "--", prompt,
+	)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("run interactive Claude Code: %w", err)
+	}
+	return nil
+}

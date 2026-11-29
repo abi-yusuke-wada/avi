@@ -1,0 +1,194 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"avi/internal/gitjob"
+	"avi/internal/qemuvm"
+	"avi/internal/vmproto"
+)
+
+type chatOptions struct {
+	auth, flake, out, launcher string
+}
+
+func chatCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	var opts chatOptions
+	flags := flag.NewFlagSet("avi", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&opts.auth, "auth", "subscription", "Claude authentication: subscription or api-key")
+	flags.StringVar(&opts.flake, "flake", "", "flake directory relative to the repository root (default: detect a root flake)")
+	flags.StringVar(&opts.out, "out", "", "new directory for session artifacts")
+	flags.StringVar(&opts.launcher, "vm-launcher", "", "path to avi-vm (default: next to avi or on PATH)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || (opts.auth != "subscription" && opts.auth != "api-key") {
+		usage(stderr)
+		return 2
+	}
+
+	authCtx, stopAuth := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	claude, err := newClaudeSession(authCtx, opts.auth)
+	if err == nil {
+		err = claude.authenticate(authCtx, stdin, stdout, stderr)
+	}
+	authInterrupted := authCtx.Err() != nil
+	stopAuth()
+	if authInterrupted {
+		return 130
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 130 {
+			return 130
+		}
+		fmt.Fprintln(stderr, "avi:", err)
+		return 1
+	}
+
+	fmt.Fprint(stdout, "avi> ")
+	input := bufio.NewReader(stdin)
+	prompt, err := input.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		fmt.Fprintln(stderr, "avi: read first message:", err)
+		return 1
+	}
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return 0
+	}
+	if input.Buffered() != 0 {
+		stdin = input
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runChat(ctx, opts, claude, prompt, stdin, stdout, stderr); err != nil {
+		fmt.Fprintln(stderr, "avi:", err)
+		if ctx.Err() != nil {
+			return 130
+		}
+		return 1
+	}
+	return 0
+}
+
+func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, prompt string, stdin io.Reader, stdout, stderr io.Writer) (jobErr error) {
+	launcher := opts.launcher
+	if launcher == "" {
+		launcher = filepath.Join(filepath.Dir(claude.self), "avi-vm")
+		if _, err := os.Stat(launcher); errors.Is(err, os.ErrNotExist) {
+			launcher = "avi-vm"
+		}
+	}
+	launcher, err := exec.LookPath(launcher)
+	if err != nil {
+		return fmt.Errorf("locate avi-vm (build it with make vm): %w", err)
+	}
+	scratch, err := os.MkdirTemp("", "avi-chat-")
+	if err != nil {
+		return fmt.Errorf("create session workspace: %w", err)
+	}
+	defer func() { jobErr = errors.Join(jobErr, os.RemoveAll(scratch)) }()
+	archive := filepath.Join(scratch, "checkout.tar")
+	if err := gitjob.Snapshot(ctx, ".", archive, stderr); err != nil {
+		return err
+	}
+	out, err := chatOutputDir(opts.out, claude.stateRoot)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Artifacts:", out)
+	runLog, err := createArtifact(out, "run.log")
+	if err != nil {
+		return err
+	}
+	defer func() { jobErr = errors.Join(jobErr, runLog.Close()) }()
+	commandsLog, err := createArtifact(out, "commands.log")
+	if err != nil {
+		return err
+	}
+	defer func() { jobErr = errors.Join(jobErr, commandsLog.Close()) }()
+
+	fmt.Fprintln(stdout, "Starting the work VM…")
+	bootCtx, cancelBoot := context.WithTimeout(ctx, 3*time.Minute)
+	vm, err := qemuvm.Start(bootCtx, launcher, claude.self, runLog)
+	if err != nil {
+		cancelBoot()
+		return err
+	}
+	defer func() { jobErr = errors.Join(jobErr, vm.Close()) }()
+	client := vmproto.NewClient(vm.Conn)
+	err = client.Ready(bootCtx)
+	cancelBoot()
+	if err != nil {
+		return fmt.Errorf("wait for work VM: %w", err)
+	}
+	if err := client.Load(ctx, archive, opts.flake); err != nil {
+		return fmt.Errorf("load repository in VM: %w", err)
+	}
+	defer func() {
+		patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		path, err := saveVMPatch(patchCtx, client, out)
+		if err != nil {
+			jobErr = errors.Join(jobErr, fmt.Errorf("save VM changes: %w", err))
+			return
+		}
+		fmt.Fprintln(stdout, "Changes:", path)
+	}()
+
+	bridgeDir := filepath.Join(scratch, "mcp")
+	if err := os.Mkdir(bridgeDir, 0o700); err != nil {
+		return fmt.Errorf("create VM tool directory: %w", err)
+	}
+	closeTools, err := serveVMTools(ctx, filepath.Join(bridgeDir, "tools.sock"), client, commandsLog)
+	if err != nil {
+		return err
+	}
+	defer closeTools()
+	claude.bridgeDir = bridgeDir
+
+	return claude.chat(ctx, prompt, stdin, stdout, stderr)
+}
+
+func chatOutputDir(requested, stateRoot string) (string, error) {
+	if requested != "" {
+		return makeOutputDir(requested)
+	}
+	parent := filepath.Join(stateRoot, "sessions")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", fmt.Errorf("create session artifact parent: %w", err)
+	}
+	return os.MkdirTemp(parent, "session-")
+}
+
+func saveVMPatch(ctx context.Context, client *vmproto.Client, out string) (string, error) {
+	file, err := os.CreateTemp(out, ".changes-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(file.Name())
+	patchErr := client.Patch(ctx, file)
+	if err := errors.Join(patchErr, file.Close()); err != nil {
+		return "", err
+	}
+	path := filepath.Join(out, "changes.patch")
+	return path, os.Rename(file.Name(), path)
+}

@@ -1,0 +1,330 @@
+package vmproto
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"avi/internal/gitjob"
+	"avi/internal/jobexec"
+)
+
+type guest struct {
+	root     string
+	checkout string
+	baseline string
+	flake    string
+	log      io.Writer
+}
+
+// Worker runs in the guest and opens the dedicated virtio serial port.
+func Worker(ctx context.Context, devicePath string, log io.Writer) error {
+	port, err := os.OpenFile(devicePath, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open guest worker port: %w", err)
+	}
+	defer port.Close()
+	info, err := port.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect guest worker port: %w", err)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("guest worker port must be a character device")
+	}
+	stop := context.AfterFunc(ctx, func() { _ = port.Close() })
+	defer stop()
+	if err := serve(ctx, port, log); err != nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
+	root, err := os.MkdirTemp("", "avi-worker-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log}
+	if err := writeFrame(port, frame{Operation: "ready", Version: protocolVersion}, nil); err != nil {
+		return fmt.Errorf("notify host worker is ready: %w", err)
+	}
+	var commandDone chan error
+	var cancelCommand context.CancelFunc
+	defer func() {
+		if commandDone != nil {
+			cancelCommand()
+			_ = port.Close()
+			<-commandDone
+		}
+	}()
+	for ctx.Err() == nil {
+		request, err := readFrame(port)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read host request: %w", err)
+		}
+		if request.Operation != "load" && request.Size != 0 {
+			return fmt.Errorf("unexpected request body for %q", request.Operation)
+		}
+		if request.Operation == "cancel" {
+			if cancelCommand != nil {
+				cancelCommand()
+			}
+			continue
+		}
+		if commandDone != nil {
+			err := <-commandDone
+			cancelCommand()
+			commandDone, cancelCommand = nil, nil
+			if err != nil {
+				return err
+			}
+		}
+		if request.Operation == "run" {
+			commandCtx, cancel := context.WithCancel(ctx)
+			cancelCommand = cancel
+			commandDone = make(chan error, 1)
+			go func(req frame, done chan<- error) {
+				defer cancel()
+				done <- g.handle(commandCtx, port, req)
+			}(request, commandDone)
+			continue
+		}
+		if err := g.handle(ctx, port, request); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame) error {
+	budget := 5 * time.Minute
+	if request.TimeoutMillis > 0 {
+		budget = time.Duration(min(request.TimeoutMillis, time.Hour.Milliseconds())) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	response := frame{Operation: request.Operation}
+	var err error
+	var body io.Reader
+	switch request.Operation {
+	case "load":
+		if request.Size <= 0 || request.Size > maxArchive {
+			return fmt.Errorf("invalid snapshot size %d", request.Size)
+		}
+		archive, openErr := os.CreateTemp(g.root, "snapshot-")
+		if openErr != nil {
+			return openErr
+		}
+		defer os.Remove(archive.Name())
+		transferErr := readBody(port, archive, request.Size, maxArchive)
+		if err := errors.Join(transferErr, archive.Close()); err != nil {
+			return fmt.Errorf("receive repository snapshot: %w", err)
+		}
+		err = g.load(ctx, archive.Name(), request.Flake)
+	case "run":
+		var output []byte
+		output, response.ExitCode, err = g.run(ctx, request.Command)
+		response.Size = int64(len(output))
+		body = bytes.NewReader(output)
+	case "patch":
+		var file *os.File
+		file, response.Size, err = g.patch(ctx)
+		if file != nil {
+			defer os.Remove(file.Name())
+			defer file.Close()
+			body = file
+		}
+	default:
+		err = fmt.Errorf("unknown worker operation %q", request.Operation)
+	}
+	if err != nil {
+		response.Error = err.Error()
+	}
+	if err := writeFrame(port, response, body); err != nil {
+		return fmt.Errorf("send guest %s response: %w", request.Operation, err)
+	}
+	return nil
+}
+
+func (g *guest) load(ctx context.Context, archive, flake string) error {
+	if g.baseline != "" {
+		return errors.New("a repository snapshot is already open")
+	}
+	baseline, err := gitjob.RestoreSnapshot(ctx, archive, g.checkout, g.log)
+	if err == nil && flake == "" {
+		flakeInfo, statErr := os.Lstat(filepath.Join(g.checkout, "flake.nix"))
+		if statErr == nil && flakeInfo.Mode().IsRegular() {
+			flake = "."
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			err = statErr
+		}
+	}
+	if err == nil && flake != "" {
+		_, err = flakeReference(g.checkout, flake)
+	}
+	if err != nil {
+		return errors.Join(err, os.RemoveAll(g.checkout))
+	}
+	g.baseline = baseline
+	g.flake = flake
+	return nil
+}
+
+func (g *guest) run(ctx context.Context, command string) ([]byte, int, error) {
+	if g.baseline == "" {
+		return nil, -1, errors.New("load a repository snapshot before running a command")
+	}
+	if len(command) == 0 || len(command) > maxCommand {
+		return nil, -1, fmt.Errorf("command must contain between 1 and %d bytes", maxCommand)
+	}
+
+	args := []string{"--noprofile", "--norc", "-c", command}
+	cmd := exec.Command("bash", args...)
+	if g.flake != "" {
+		ref, err := flakeReference(g.checkout, g.flake)
+		if err != nil {
+			return nil, -1, err
+		}
+		nixArgs := []string{"--extra-experimental-features", "nix-command flakes", "develop", "--no-write-lock-file", ref, "--command", "bash"}
+		cmd = exec.Command("nix", append(nixArgs, args...)...)
+	}
+	cmd.Dir = g.checkout
+	cmd.Env = []string{"TERM=dumb", "LANG=C.UTF-8"}
+	for _, name := range []string{
+		"HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "NIX_PATH", "NIX_REMOTE",
+		"SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "HTTPS_PROXY", "https_proxy",
+	} {
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, -1, err
+	}
+	defer reader.Close()
+	var output commandOutput
+	drained := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&output, reader)
+		drained <- err
+	}()
+	code, runErr := jobexec.Run(ctx, cmd, writer)
+	closeErr := writer.Close()
+	// A detached process can still have the output pipe open.
+	_ = reader.SetReadDeadline(time.Now().Add(time.Second))
+	drainErr := <-drained
+	if errors.Is(drainErr, os.ErrDeadlineExceeded) {
+		drainErr = nil
+	}
+	return output.bytes(), code, errors.Join(runErr, closeErr, drainErr)
+}
+
+func (g *guest) patch(ctx context.Context) (_ *os.File, size int64, err error) {
+	if g.baseline == "" {
+		return nil, 0, errors.New("load a repository snapshot before requesting a patch")
+	}
+	file, err := os.CreateTemp(g.root, "patch-")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() {
+		if err != nil {
+			_ = file.Close()
+			_ = os.Remove(file.Name())
+		}
+	}()
+	writer := patchWriter{file: file}
+	if err := gitjob.Diff(ctx, g.checkout, g.baseline, &writer, g.log); err != nil {
+		return nil, 0, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, err
+	}
+	return file, writer.size, nil
+}
+
+func flakeReference(checkout, ref string) (string, error) {
+	path, output, _ := strings.Cut(strings.TrimPrefix(ref, "path:"), "#")
+	if path == "" {
+		path = "."
+	}
+	if !filepath.IsLocal(path) || strings.ContainsAny(path, ":?\x00") ||
+		strings.ContainsAny(output, "#?\x00") || strings.IndexFunc(output, unicode.IsSpace) >= 0 {
+		return "", fmt.Errorf("invalid development shell reference %q; use a repository-relative path", ref)
+	}
+	checkout, err := filepath.EvalSymlinks(checkout)
+	if err != nil {
+		return "", fmt.Errorf("resolve checkout: %w", err)
+	}
+	target, err := filepath.EvalSymlinks(filepath.Join(checkout, path))
+	if err != nil {
+		return "", fmt.Errorf("resolve development shell %q: %w", ref, err)
+	}
+	relative, err := filepath.Rel(checkout, target)
+	if err != nil || !filepath.IsLocal(relative) {
+		return "", fmt.Errorf("development shell %q must stay inside the checkout", ref)
+	}
+	flake, err := os.Lstat(filepath.Join(target, "flake.nix"))
+	if err != nil {
+		return "", fmt.Errorf("find development shell %q: %w", ref, err)
+	}
+	if !flake.Mode().IsRegular() {
+		return "", fmt.Errorf("development shell %q must contain a regular flake.nix", ref)
+	}
+	target = "path:" + target
+	if output != "" {
+		target += "#" + output
+	}
+	return target, nil
+}
+
+const truncatedOutput = "\n[avi: guest command output truncated]\n"
+
+type commandOutput struct {
+	buffer    bytes.Buffer
+	truncated bool
+}
+
+func (o *commandOutput) Write(data []byte) (int, error) {
+	size := min(maxOutput-len(truncatedOutput)-o.buffer.Len(), len(data))
+	o.buffer.Write(data[:size])
+	o.truncated = o.truncated || size < len(data)
+	return len(data), nil
+}
+
+func (o *commandOutput) bytes() []byte {
+	if o.truncated {
+		o.buffer.WriteString(truncatedOutput)
+	}
+	return o.buffer.Bytes()
+}
+
+type patchWriter struct {
+	file *os.File
+	size int64
+}
+
+func (w *patchWriter) Write(data []byte) (int, error) {
+	if w.size+int64(len(data)) > maxPatch {
+		return 0, fmt.Errorf("patch exceeds %d bytes", maxPatch)
+	}
+	count, err := w.file.Write(data)
+	w.size += int64(count)
+	return count, err
+}
