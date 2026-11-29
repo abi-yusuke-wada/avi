@@ -1,0 +1,144 @@
+package gitjob
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source := filepath.Join(root, "source worktree")
+	checkout := filepath.Join(root, "checkout")
+	archive := filepath.Join(root, "snapshot.tar")
+	var log bytes.Buffer
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		output, err := gitOutput(ctx, dir, &log, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, &log)
+		}
+		return output
+	}
+	write := func(dir, name, content string, mode os.FileMode) {
+		t.Helper()
+		target := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(source, ".gitignore", "ignored.txt\ntracked-ignored.txt\n", 0o600)
+	write(source, "nested/staged.txt", "base\n", 0o600)
+	write(source, "executable.sh", "#!/bin/sh\n", 0o700)
+	write(source, "deleted.txt", "delete me\n", 0o600)
+	write(source, "redirected/example.txt", "tracked file\n", 0o600)
+	write(source, "tracked-ignored.txt", "keep tracked\n", 0o600)
+	git(source, "init", "--quiet", "--template=")
+	git(source, "add", "--force", "--all")
+	// Add a synthetic credential-path entry to the index using an existing
+	// Git object. The fixture never reads a matching filesystem path.
+	object := git(source, "hash-object", "tracked-ignored.txt")
+	git(source, "update-index", "--add", "--cacheinfo", "100644,"+object+",old.env")
+	git(source, "-c", "user.name=Avi test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+	base := git(source, "rev-parse", "HEAD")
+	git(source, "update-index", "--force-remove", "old.env")
+	git(source, "update-index", "--add", "--cacheinfo", "100644,"+object+",tracked.env")
+	write(source, "nested/staged.txt", "staged\n", 0o600)
+	git(source, "add", "nested/staged.txt")
+	write(source, "nested/staged.txt", "latest working contents\n", 0o600)
+	write(source, "new.txt", "initial untracked\n", 0o600)
+	write(source, "ignored.txt", "excluded\n", 0o600)
+	write(source, "globally-ignored.txt", "excluded by user config\n", 0o600)
+	write(root, "global-ignore", "globally-ignored.txt\n", 0o600)
+	globalConfig := filepath.Join(root, "git.config")
+	git(source, "config", "--file", globalConfig, "core.excludesFile", filepath.Join(root, "global-ignore"))
+	t.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
+	write(source, "nested/example.env", "dummy fixture\n", 0o600)
+	write(source, "secrets/example.txt", "dummy fixture\n", 0o600)
+	write(source, "profile/.claude/.credentials.json", "dummy fixture\n", 0o600)
+	write(source, "profile/.config/gh/hosts.yml", "dummy fixture\n", 0o600)
+	if err := os.Remove(filepath.Join(source, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(source, "redirected/example.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(source, "redirected")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("secrets", filepath.Join(source, "redirected")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../new.txt", filepath.Join(source, "nested/link")); err != nil {
+		t.Fatal(err)
+	}
+	before := git(source, "status", "--porcelain=v1")
+	if err := Snapshot(ctx, filepath.Join(source, "nested"), archive, &log); err != nil {
+		t.Fatalf("snapshot: %v\n%s", err, &log)
+	}
+	baseline, err := RestoreSnapshot(ctx, archive, checkout, &log)
+	if err != nil {
+		t.Fatalf("restore: %v\n%s", err, &log)
+	}
+	if after := git(source, "status", "--porcelain=v1"); after != before {
+		t.Fatalf("source changed from %q to %q", before, after)
+	}
+	if baseline == base || git(checkout, "rev-list", "--count", "HEAD") != "1" {
+		t.Fatal("source history was imported into the VM checkout")
+	}
+	wantFiles := ".gitignore\nexecutable.sh\nnested/link\nnested/staged.txt\nnew.txt\nredirected\ntracked-ignored.txt"
+	if got := git(checkout, "ls-files"); got != wantFiles {
+		t.Fatalf("restored files:\n%s\nwant:\n%s", got, wantFiles)
+	}
+	if info, err := os.Stat(filepath.Join(checkout, "executable.sh")); err != nil || info.Mode()&0o100 == 0 {
+		t.Fatalf("executable bit was lost: %v, %v", info, err)
+	}
+	if target, err := os.Readlink(filepath.Join(checkout, "nested/link")); err != nil || target != "../new.txt" {
+		t.Fatalf("symlink is %q, %v", target, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(checkout, "nested/staged.txt")); err != nil || string(data) != "latest working contents\n" {
+		t.Fatalf("restored working contents are %q, %v", data, err)
+	}
+	var diff bytes.Buffer
+	if err := Diff(ctx, checkout, baseline, &diff, &log); err != nil || diff.Len() != 0 {
+		t.Fatalf("restored snapshot is dirty: %v\n%s", err, &diff)
+	}
+	write(checkout, "new.txt", "VM edit\n", 0o600)
+	if err := Diff(ctx, checkout, baseline, &diff, &log); err != nil || !strings.Contains(diff.String(), "+VM edit\n") {
+		t.Fatalf("expected VM edit in patch: %v\n%s", err, &diff)
+	}
+}
+
+func TestExtractSnapshotRejectsEscapes(t *testing.T) {
+	for _, header := range []tar.Header{
+		{Name: "../outside", Typeflag: tar.TypeReg},
+		{Name: "/outside", Typeflag: tar.TypeReg},
+		{Name: ".git/config", Typeflag: tar.TypeReg},
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "../outside"},
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/outside"},
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "nested/../outside"},
+		{Name: "hardlink", Typeflag: tar.TypeLink, Linkname: "some-file"},
+	} {
+		t.Run(header.Name+" -> "+header.Linkname, func(t *testing.T) {
+			var data bytes.Buffer
+			writer := tar.NewWriter(&data)
+			if err := writer.WriteHeader(&header); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := extractSnapshot(context.Background(), &data, t.TempDir()); err == nil {
+				t.Fatalf("accepted unsafe archive entry %+v", header)
+			}
+		})
+	}
+}

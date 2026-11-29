@@ -20,19 +20,26 @@ type options struct {
 }
 
 func main() {
-	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(command(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func command(args []string, stdout, stderr io.Writer) int {
+func command(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		usage(stdout)
 		return 0
 	}
-	if len(args) == 0 || args[0] != "run" {
-		usage(stderr)
-		return 2
+	if len(args) > 0 {
+		switch args[0] {
+		case "run":
+			return runCommand(args[1:], stdout, stderr)
+		case "vm-worker", "vm-mcp":
+			return vmHelper(args, stdin, stdout, stderr)
+		}
 	}
+	return chatCommand(args, stdin, stdout, stderr)
+}
 
+func runCommand(args []string, stdout, stderr io.Writer) int {
 	var opts options
 	flags := flag.NewFlagSet("avi run", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -45,7 +52,7 @@ func command(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&opts.prompt, "prompt", "", "task for Codex")
 	flags.StringVar(&opts.out, "out", "", "new directory for job artifacts")
 	flags.DurationVar(&opts.timeout, "timeout", 5*time.Minute, "job time limit")
-	if err := flags.Parse(args[1:]); err != nil {
+	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
@@ -87,6 +94,7 @@ func command(args []string, stdout, stderr io.Writer) int {
 }
 
 func usage(output io.Writer) {
+	fmt.Fprintln(output, "Usage: avi [--auth subscription|api-key] [--flake DIR] [--out DIR] [--vm-launcher PATH]")
 	fmt.Fprintln(output, "Usage: avi run --repo DIR --commit REV --prompt TEXT --out DIR [--timeout 5m] -- TEST [ARG ...]")
 }
 

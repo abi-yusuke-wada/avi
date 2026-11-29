@@ -1,4 +1,4 @@
-.PHONY: build test demo
+.PHONY: build vm test demo infra-check
 
 build test: export GOCACHE := $(abspath .cache/avi/go-build)
 build test: export GOTMPDIR := $(abspath .cache/avi/tmp)
@@ -6,7 +6,12 @@ build test: export TMPDIR := $(abspath .cache/avi/tmp)
 build test: | .cache/avi/tmp
 
 build:
-	go build -o bin/avi ./cmd/avi
+	CGO_ENABLED=0 go build -o bin/avi ./cmd/avi
+
+vm:
+	mkdir -p bin
+	nix --extra-experimental-features 'nix-command flakes' build path:./nix#avi-vm --out-link bin/avi-vm-package
+	ln -sfn avi-vm-package/bin/avi-vm bin/avi-vm
 
 test:
 	go test ./cmd/... ./internal/...
@@ -21,3 +26,8 @@ demo:
 	else \
 		exec sh examples/demo.sh; \
 	fi
+
+infra-check:
+	tofu -chdir=infra fmt -check -recursive
+	tofu -chdir=infra init -backend=false -input=false
+	tofu -chdir=infra validate
