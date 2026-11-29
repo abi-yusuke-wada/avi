@@ -11,7 +11,7 @@
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
           default = pkgs.mkShell {
-            packages = [ pkgs.go pkgs.git pkgs.gnumake pkgs.bubblewrap pkgs.socat ];
+            packages = [ pkgs.go pkgs.git pkgs.gnumake pkgs.bubblewrap pkgs.socat pkgs.opentofu ];
             GOTOOLCHAIN = "local";
           };
         });

@@ -7,3 +7,9 @@
 .env.*
 secrets/
 .secrets/
+/infra/.terraform/
+/infra/backend.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log

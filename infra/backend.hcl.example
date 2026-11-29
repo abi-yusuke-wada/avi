@@ -1,0 +1,6 @@
+# backend.hcl にコピーして値を設定し、`tofu -chdir=infra init -backend-config=backend.hcl` で使います。
+bucket       = "REPLACE_ME-avi-tofu-state"
+key          = "prod/terraform.tfstate"
+region       = "ap-northeast-1"
+encrypt      = true
+use_lockfile = true

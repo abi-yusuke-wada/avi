@@ -1,4 +1,4 @@
-.PHONY: build vm test demo
+.PHONY: build vm test demo infra-check
 
 build test: export GOCACHE := $(abspath .cache/avi/go-build)
 build test: export GOTMPDIR := $(abspath .cache/avi/tmp)
@@ -26,3 +26,8 @@ demo:
 	else \
 		exec sh examples/demo.sh; \
 	fi
+
+infra-check:
+	tofu -chdir=infra fmt -check -recursive
+	tofu -chdir=infra init -backend=false -input=false
+	tofu -chdir=infra validate
