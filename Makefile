@@ -1,4 +1,4 @@
-.PHONY: build vm test demo infra-check
+.PHONY: build vm test demo infra-check codex-dev
 
 build test: export GOCACHE := $(abspath .cache/avi/go-build)
 build test: export GOTMPDIR := $(abspath .cache/avi/tmp)
@@ -31,3 +31,6 @@ infra-check:
 	tofu -chdir=infra fmt -check -recursive
 	tofu -chdir=infra init -backend=false -input=false
 	tofu -chdir=infra validate
+
+codex-dev:
+	codex --config 'approval_policy={granular={sandbox_approval=false, rules=false, mcp_elicitations=true, request_permissions=false, skill_approval=false}}'
