@@ -21,11 +21,12 @@ import (
 // Mirror keeps the last VM version accepted for each working-tree file.
 // Its caller serializes operations.
 type Mirror struct {
-	root     string
-	log      io.Writer
-	excludes []string
-	base     map[string]fileVersion
-	pending  map[string]mirrorConflict
+	root      string
+	log       io.Writer
+	excludes  []string
+	base      map[string]fileVersion
+	published map[string]bool // Paths shared with the host, including untracked files later ignored.
+	pending   map[string]mirrorConflict
 }
 
 type fileVersion struct {
@@ -47,7 +48,7 @@ func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	excludes, err := snapshotExclusions(root, reservedDirs)
+	excludes, err := repositoryExclusions(ctx, root, log, reservedDirs)
 	if err != nil {
 		return nil, err
 	}
@@ -61,10 +62,27 @@ func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, 
 		return nil, err
 	}
 	base := make(map[string]fileVersion, len(entries))
+	published := make(map[string]bool, len(entries))
 	for name, entry := range entries {
 		base[name] = entry.version
+		published[name] = true
 	}
-	return &Mirror{root: root, log: log, excludes: excludes, base: base, pending: make(map[string]mirrorConflict)}, nil
+	return &Mirror{root: root, log: log, excludes: excludes, base: base, published: published, pending: make(map[string]mirrorConflict)}, nil
+}
+
+// A worktree's Git directory and its shared object/config directory can live
+// inside the worktree under ordinary names. Exclude both from either side of
+// a sync, including paths selected by a previous snapshot.
+func repositoryExclusions(ctx context.Context, root string, log io.Writer, reserved []string) ([]string, error) {
+	dirs := append([]string(nil), reserved...)
+	for _, option := range []string{"--git-dir", "--git-common-dir"} {
+		dir, err := gitOutput(ctx, root, log, "rev-parse", "--path-format=absolute", option)
+		if err != nil {
+			return nil, fmt.Errorf("locate %s: %w", option, err)
+		}
+		dirs = append(dirs, dir)
+	}
+	return snapshotExclusions(root, dirs)
 }
 
 // readMirrorArchive validates the complete input before any worktree changes.
@@ -237,7 +255,12 @@ func RequiresHostReview(name string) bool {
 	return strings.HasPrefix(base, ".envrc") || strings.HasSuffix(base, ".nix")
 }
 
-func (m *Mirror) record(name string, version fileVersion) {
+func (m *Mirror) record(name string, version fileVersion, published bool) {
+	if published {
+		m.published[name] = true
+	} else {
+		delete(m.published, name)
+	}
 	delete(m.pending, name)
 	if version.kind == 0 {
 		delete(m.base, name)
@@ -277,7 +300,13 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 				return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
 			}
 		}
-		m.record(resolving, guest.version)
+		shared := guest.version.kind != 0
+		if keepHost {
+			// Keeping a private, ignored host file must never publish it
+			// to a later verification checkout.
+			shared = m.published[resolving] && host.kind != 0 && host.kind != '!'
+		}
+		m.record(resolving, guest.version, shared)
 		return m.conflicts(), nil
 	}
 
@@ -312,7 +341,7 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 				return m.conflicts(), err
 			}
 			if host == e.version {
-				m.record(name, e.version)
+				m.record(name, e.version, e.version.kind != 0)
 			} else {
 				m.pending[name] = mirrorConflict{host, e.version}
 			}
@@ -330,12 +359,13 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		if err != nil {
 			return m.conflicts(), fmt.Errorf("reflect VM change to %q: %w", name, err)
 		}
-		m.record(name, e.version)
+		m.record(name, e.version, e.version.kind != 0)
 	}
 	return m.conflicts(), nil
 }
 
 var errHostChanged = errors.New("host path changed")
+var errRegularAncestor = fmt.Errorf("ancestor is a regular file: %w", errHostChanged)
 
 // mirrorParent pins every ancestor without traversing symlinks and refuses to
 // enter a nested checkout. The caller closes the result unless it is root.
@@ -352,6 +382,14 @@ func mirrorParent(root *os.File, name string, create bool) (*os.File, error) {
 				fd, err = syscall.Openat(int(parent.Fd()), part, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 			} else {
 				err = e
+			}
+		}
+		// Linux reports ENOTDIR for both a file and a symlink with these
+		// flags. Only a confirmed regular file proves its child is absent.
+		if errors.Is(err, syscall.ENOTDIR) {
+			entry, statErr := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), part))
+			if statErr == nil && entry.Mode().IsRegular() {
+				err = errRegularAncestor
 			}
 		}
 		if parent != root {
@@ -384,6 +422,9 @@ func (m *Mirror) observeHost(ctx context.Context, root *os.File, name string) (f
 func (m *Mirror) observeHostTo(ctx context.Context, root *os.File, name string, out io.Writer) (fileVersion, error) {
 	parent, err := m.eligibleParent(ctx, root, name)
 	var current fileVersion
+	if errors.Is(err, errRegularAncestor) {
+		return current, nil
+	}
 	if err == nil && parent != nil {
 		if parent != root {
 			defer parent.Close()
@@ -504,6 +545,9 @@ func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
 // eligibleParent checks the host's ignore and directory boundaries before
 // opening file contents. A nil parent means its directory does not exist yet.
 func (m *Mirror) eligibleParent(ctx context.Context, root *os.File, name string) (*os.File, error) {
+	if excludedFromSession(name, m.excludes) {
+		return nil, errHostChanged
+	}
 	parent, err := mirrorParent(root, name, false)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -523,6 +567,9 @@ func (m *Mirror) eligibleParent(ctx context.Context, root *os.File, name string)
 
 func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base fileVersion, want mirrorEntry, contents *os.File) error {
 	parent, err := m.eligibleParent(ctx, root, name)
+	if errors.Is(err, errRegularAncestor) && want.version.kind == 0 {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -567,14 +614,13 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		}
 		defer syscall.Unlink(staged)
 	}
-	// A user may have edited or replaced the path while the VM contents
-	// were being prepared. Recheck immediately before publishing.
-	now, mode, err := hostVersion(ctx, dest)
-	if err != nil {
-		return err
-	}
-	if now != base || mode != perm {
-		return errHostChanged
+	var checked *checkedHostFile
+	if base.kind != 0 {
+		checked, err = pinHostVersion(ctx, dest, base, perm)
+		if err != nil {
+			return err
+		}
+		defer checked.file.Close()
 	}
 	visible, err := mirrorParent(root, name, false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -600,21 +646,20 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	switch {
-	case want.version.kind == 0:
-		if err := syscall.Unlink(dest); err != nil {
-			return err
-		}
-		pruneEmptyParents(root, name)
-	case base.kind == 0:
+	if base.kind == 0 {
 		if err := os.Link(staged, dest); err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return errHostChanged
 			}
 			return err
 		}
-	default:
-		return os.Rename(staged, dest)
+		return nil
+	}
+	if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, m.log); err != nil {
+		return err
+	}
+	if want.version.kind == 0 {
+		pruneEmptyParents(root, name)
 	}
 	return nil
 }

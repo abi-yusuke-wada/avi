@@ -4,12 +4,63 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestArchiveSnapshotEntryRetriesEntryRemovedAfterLstat(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		dir := t.TempDir()
+		source := filepath.Join(dir, "selected")
+		if symlink {
+			if err := os.Symlink("target", source); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeMirrorFile(t, dir, "selected", "data")
+		}
+		info, err := os.Lstat(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(source); err != nil {
+			t.Fatal(err)
+		}
+		_, err = archiveSnapshotEntry(context.Background(), tar.NewWriter(io.Discard), source, "selected", info)
+		if !errors.Is(err, errHostChanged) {
+			t.Fatalf("expected snapshot retry when selected %s disappeared, got %v", info.Mode(), err)
+		}
+	}
+}
+
+func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	writeMirrorFile(t, f.repo, ".git/info/exclude", "private-cache\n")
+	writeMirrorFile(t, f.repo, "private-cache", "local")
+	writeMirrorFile(t, f.vm, "private-cache", "guest")
+	archive := f.apply("private-cache")
+	if _, err := f.mirror.Resolve(f.ctx, archive, "private-cache", true); err != nil {
+		t.Fatal(err)
+	}
+	verified := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := tar.NewReader(r).Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected empty snapshot after keeping local cache: %v", err)
+	}
+}
 
 func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 	ctx := context.Background()

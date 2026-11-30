@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"avi/internal/gitjob"
 	"avi/internal/vmproto"
@@ -19,6 +20,38 @@ type worktreeTestGuest struct {
 	archive string
 	calls   int
 	verify  func(string, string) (vmproto.Result, error)
+}
+
+type deadlineTestGuest struct {
+	worktreeTestGuest
+	cancel context.CancelFunc
+	check  func(context.Context) error
+}
+
+func (g deadlineTestGuest) Run(ctx context.Context, _ string) (vmproto.Result, error) {
+	g.cancel()
+	return vmproto.Result{ExitCode: -1}, ctx.Err()
+}
+
+func (g deadlineTestGuest) Snapshot(ctx context.Context, _ io.Writer) error { return g.check(ctx) }
+
+func TestLiveWorktreePublishesAfterCommandBudgetEnds(t *testing.T) {
+	commandCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	commandDeadline, _ := commandCtx.Deadline()
+	stopSnapshot := errors.New("test snapshot received")
+	g := deadlineTestGuest{cancel: cancel, check: func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		if ctx.Err() != nil || !ok || !deadline.After(commandDeadline) {
+			t.Fatalf("post-command publication needs its own bounded budget: %v, %v", deadline, ctx.Err())
+		}
+		return stopSnapshot
+	}}
+	w := liveWorktree{guest: g, mirror: &gitjob.Mirror{}, scratch: t.TempDir()}
+	_, err := w.Run(commandCtx, "edit")
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, stopSnapshot) {
+		t.Fatalf("expected command and publication results: %v", err)
+	}
 }
 
 func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
@@ -87,7 +120,7 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 	}
 	// Retrying an approval after a write failure must first show the review.
 	w.out = out
-	if _, err = w.Resolve(ctx, name, false); err == nil {
+	if _, err = w.Resolve(ctx, name, false, "unpublished"); err == nil {
 		t.Fatal("accepted an unshown version")
 	}
 	first, content := readReview(err.Error())
@@ -101,7 +134,7 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 	if err := os.WriteFile(other, []byte("host addition\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	result, err := w.Resolve(ctx, name, false)
+	result, err := w.Resolve(ctx, name, false, filepath.Base(first))
 	if err == nil {
 		t.Fatal("accepted a stale approval")
 	}
@@ -110,11 +143,29 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 		t.Fatalf("expected a distinct review of the new host version: %s", updated)
 	}
 	checkHost("editor save")
-	if _, err := w.Resolve(ctx, name, false); err != nil {
+	// Another tool publishes a new comparison before the earlier decision
+	// arrives. Neither choice may consume that newer conflict.
+	write(host, "newer editor save")
+	if _, err = w.Verify(ctx, ""); err == nil {
+		t.Fatal("expected the conflict check to report an updated review")
+	}
+	third, _ := readReview(err.Error())
+	if third == second {
+		t.Fatal("updated review reused an old filename")
+	}
+	for _, keepHost := range []bool{true, false} {
+		if _, err := w.Resolve(ctx, name, keepHost, filepath.Base(second)); err == nil || !strings.Contains(err.Error(), third) {
+			t.Fatalf("stale decision did not return the current review: %v", err)
+		}
+		checkHost("newer editor save")
+	}
+	result, err = w.Resolve(ctx, name, false, filepath.Base(third))
+	if err != nil {
 		t.Fatal(err)
 	}
+	remaining, _ := readReview(result.Output)
 	checkHost("proposed")
-	if _, err := w.Resolve(ctx, "other.nix", true); err != nil {
+	if _, err := w.Resolve(ctx, "other.nix", true, filepath.Base(remaining)); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(other); err != nil || string(b) != "host addition\n" {
@@ -212,7 +263,7 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 		}
 		return vmproto.Result{ExitCode: 2, Output: "old name missing"}, nil
 	}}
-	w := liveWorktree{guest: guest, mirror: mirror, dir: root, scratch: scratch, out: out, log: io.Discard}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
 	if result, err := w.Run(ctx, "edit then test"); err != nil || result.ExitCode != 1 {
 		t.Fatalf("run: %+v, %v", result, err)
 	}
@@ -234,7 +285,7 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	if _, err := w.Run(ctx, "next edit"); err == nil || guest.calls != 2 {
 		t.Fatalf("VM continued while waiting for a decision: %d runs, %v", guest.calls, err)
 	}
-	if _, err := w.Resolve(ctx, "production", true); err != nil {
+	if _, err := w.Resolve(ctx, "production", true, w.reviewID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.Run(ctx, "continue in the same VM"); err != nil || guest.calls != 3 {
@@ -249,5 +300,59 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	}
 	if result, err := w.Verify(ctx, "make test"); err == nil || !strings.Contains(err.Error(), "changed during verification") || result.Output != "passed" {
 		t.Fatalf("stale test result: %+v, %v", result, err)
+	}
+	if copies, err := filepath.Glob(filepath.Join(out, "guest-*.tar")); err != nil || len(copies) != 0 {
+		t.Fatalf("unexpected recovery snapshots after completed verification: %v, %v", copies, err)
+	}
+	guest.verify = func(string, string) (vmproto.Result, error) {
+		return vmproto.Result{}, vmproto.ErrConnectionBroken
+	}
+	_, err = w.Verify(ctx, "make test")
+	copies, globErr := filepath.Glob(filepath.Join(out, "guest-*.tar"))
+	if !errors.Is(err, vmproto.ErrConnectionBroken) || globErr != nil || len(copies) != 1 || !strings.Contains(err.Error(), copies[0]) {
+		t.Fatalf("missing recovery snapshot after disconnect: %v, %v, %v", copies, err, globErr)
+	}
+	want, wantErr := fileDigest(guest.archive)
+	got, gotErr := fileDigest(copies[0])
+	if wantErr != nil || gotErr != nil || want != got {
+		t.Fatalf("recovery snapshot differs from the live VM: %v, %v", wantErr, gotErr)
+	}
+
+	// A second guest command changes ignore rules after publishing "test".
+	// Both the verification upload and the after-test comparison must keep it.
+	write(vm, ".gitignore", "test\nprivate-cache\n")
+	guest.archive = filepath.Join(tmp, "ignore.tar")
+	if _, err := gitjob.SnapshotKeeping(ctx, vm, guest.archive, "HEAD", io.Discard, []string{"test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Run(ctx, "ignore the published test"); err != nil {
+		t.Fatal(err)
+	}
+	write(root, "private-cache", "local cache")
+	guest.verify = func(archive, command string) (vmproto.Result, error) {
+		checkout := filepath.Join(tmp, "verification")
+		if _, err := gitjob.RestoreSnapshot(ctx, archive, checkout, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(filepath.Join(checkout, "test")); err != nil || string(data) != "VM test" {
+			t.Fatalf("published ignored file in verification: %q, %v", data, err)
+		}
+		if _, err := os.Stat(filepath.Join(checkout, "private-cache")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unpublished ignored file in verification: %v", err)
+		}
+		return vmproto.Result{Output: "passed"}, nil
+	}
+	if _, err := w.Verify(ctx, "make test"); err != nil {
+		t.Fatalf("unchanged published input differs on recheck: %v", err)
+	}
+	guest.verify = func(string, string) (vmproto.Result, error) {
+		write(root, "test", "editor saved during verification")
+		return vmproto.Result{Output: "passed"}, nil
+	}
+	if _, err := w.Verify(ctx, "make test"); err == nil || !strings.Contains(err.Error(), "changed during verification") {
+		t.Fatalf("missed change to published ignored file: %v", err)
+	}
+	if data, err := exec.Command("git", "-C", root, "ls-files").CombinedOutput(); err != nil || len(data) != 0 {
+		t.Fatalf("verification changed the host index: %q, %v", data, err)
 	}
 }

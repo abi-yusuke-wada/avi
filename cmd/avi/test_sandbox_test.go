@@ -55,7 +55,8 @@ func TestJobTestRunsInSandbox(t *testing.T) {
 		if strings.Contains(message, "No permissions to create a new namespace") ||
 			strings.Contains(message, "Creating new namespace failed: Operation not permitted") ||
 			strings.Contains(message, "Failed to make / slave: Permission denied") ||
-			strings.Contains(message, "Failed to create NETLINK_ROUTE socket: Operation not permitted") {
+			strings.Contains(message, "Failed to create NETLINK_ROUTE socket: Operation not permitted") ||
+			strings.Contains(message, "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted") {
 			t.Skipf("test namespace unavailable: %s", message)
 		}
 		t.Fatalf("Bubblewrap probe: %v\n%s", err, output)

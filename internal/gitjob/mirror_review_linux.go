@@ -49,17 +49,13 @@ func (m *Mirror) WriteConflictDiff(ctx context.Context, archive string, w io.Wri
 }
 
 func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entry mirrorEntry, name, dir string, w io.Writer) error {
-	// Only these two fixed, regular files are inputs to git diff. In particular
-	// a symlink is reviewed as its target string, and a .gitattributes file
-	// cannot configure the diff driver.
+	// Only fixed, regular files are inputs to git diff. Symlink targets
+	// are displayed separately so they can always be quoted safely.
 	hostFile, err := os.OpenFile(filepath.Join(dir, "worktree"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
 	host, err := m.observeHostTo(ctx, root, name, hostFile)
-	if err == nil && host.kind == tar.TypeSymlink {
-		_, err = io.WriteString(hostFile, host.target)
-	}
 	if err := errors.Join(err, hostFile.Close()); err != nil {
 		return err
 	}
@@ -69,13 +65,12 @@ func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entr
 	if _, err := fmt.Fprintf(w, "\n%q\nWorktree: %s\nVM: %s\n", name, reviewVersion(host), reviewVersion(entry.version)); err != nil {
 		return err
 	}
-	if host.kind == '!' {
+	if host.kind == '!' || (host.kind != tar.TypeReg && entry.version.kind != tar.TypeReg) {
 		return nil
 	}
 
 	vmPath := filepath.Join(dir, "vm")
-	switch entry.version.kind {
-	case tar.TypeReg:
+	if entry.version.kind == tar.TypeReg {
 		f, err := os.OpenFile(vmPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return err
@@ -89,15 +84,11 @@ func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entr
 		if [sha256.Size]byte(h.Sum(nil)) != entry.version.digest {
 			return errors.New("snapshot contents changed during review")
 		}
-	case tar.TypeSymlink:
-		if err := os.WriteFile(vmPath, []byte(entry.version.target), 0600); err != nil {
-			return err
-		}
 	}
 
 	inputs := []string{"worktree", "vm"}
 	for i, version := range []fileVersion{host, entry.version} {
-		if version.kind == 0 {
+		if version.kind != tar.TypeReg {
 			inputs[i] = os.DevNull
 			continue
 		}
@@ -133,7 +124,7 @@ func reviewVersion(v fileVersion) string {
 	case 0:
 		return "missing"
 	case tar.TypeSymlink:
-		return fmt.Sprintf("symbolic link (target SHA-256 %x)", sha256.Sum256([]byte(v.target)))
+		return fmt.Sprintf("symbolic link to %q (target SHA-256 %x)", v.target, sha256.Sum256([]byte(v.target)))
 	default:
 		return fmt.Sprintf("regular file (execute bits %03o, SHA-256 %x)", v.executable, v.digest)
 	}

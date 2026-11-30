@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -107,7 +108,8 @@ func TestGuestSession(t *testing.T) {
 		}
 		guest.Close()
 	}()
-	client := NewClient(host)
+	uploadConn := &interruptUploadConn{Conn: host}
+	client := NewClient(uploadConn)
 	if err := client.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -170,6 +172,62 @@ func TestGuestSession(t *testing.T) {
 		})
 	}
 
+	t.Run("cancel in the middle of a verify chunk", func(t *testing.T) {
+		data, err := os.ReadFile(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		padded := filepath.Join(t.TempDir(), "padded.tar")
+		if err := os.WriteFile(padded, append(data, make([]byte, 2*verifyChunkSize)...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		verifyCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		uploadConn.interrupt = cancel
+		if _, err := client.Verify(verifyCtx, padded, "true"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+			t.Fatalf("verify interrupted during upload: %v", err)
+		}
+		if uploadConn.interrupt != nil {
+			t.Fatal("expected cancellation in a partially written verify chunk")
+		}
+	})
+	t.Run("unavailable verification storage", func(t *testing.T) {
+		roots, err := filepath.Glob(filepath.Join(guestRoot, "avi-worker-*"))
+		if err != nil || len(roots) != 1 {
+			t.Fatalf("guest roots: %v, %v", roots, err)
+		}
+		// Make upload creation fail for this request only.
+		original := roots[0]
+		moved := original + "-saved"
+		if err := os.Rename(original, moved); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.Rename(moved, original); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		result, err := client.Verify(ctx, snapshot, "true")
+		if err == nil || errors.Is(err, ErrConnectionBroken) || result.ExitCode != -1 || !strings.Contains(err.Error(), "guest verify") {
+			t.Fatalf("verify without upload storage: %#v, %v", result, err)
+		}
+	})
+
+	for _, request := range []struct {
+		name string
+		get  func(context.Context, io.Writer) error
+	}{
+		{"snapshot", client.Snapshot},
+		{"patch", client.Patch},
+	} {
+		t.Run(request.name+" output disk full", func(t *testing.T) {
+			err := request.get(ctx, fullDisk{})
+			if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrConnectionBroken) {
+				t.Fatalf("unwritable result destination: %v", err)
+			}
+		})
+	}
+	// Recover the same edits after the host has freed space for artifacts.
 	var patch bytes.Buffer
 	if err := client.Patch(ctx, &patch); err != nil {
 		t.Fatal(err)
@@ -226,6 +284,83 @@ func TestGuestSession(t *testing.T) {
 			t.Fatalf("verification checkout left behind: %v, %v", matches, err)
 		}
 	})
+}
+
+// Interrupt one verify upload after the worker has received part of a chunk.
+type interruptUploadConn struct {
+	net.Conn
+	interrupt context.CancelFunc
+}
+
+func (c *interruptUploadConn) Write(data []byte) (int, error) {
+	if len(data) != 4+verifyChunkSize || c.interrupt == nil {
+		return c.Conn.Write(data)
+	}
+	n, err := c.Conn.Write(data[:len(data)/2])
+	if err != nil {
+		return n, err
+	}
+	c.interrupt()
+	c.interrupt = nil
+	m, err := c.Conn.Write(data[n:])
+	return n + m, err
+}
+
+type fullDisk struct{}
+
+func (fullDisk) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestVerificationDiskFailureDrainsRemainingChunks(t *testing.T) {
+	content := bytes.Repeat([]byte("x"), 2*verifyChunkSize+7)
+	var stream bytes.Buffer
+	sourceErr, wireErr := sendVerifyChunks(context.Background(), &stream, bytes.NewReader(content), int64(len(content)))
+	if err := errors.Join(sourceErr, wireErr); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(&stream, frame{Operation: "patch"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	localErr, wireErr := readVerifyChunks(&stream, fullDisk{}, int64(len(content)))
+	if !errors.Is(localErr, syscall.ENOSPC) || wireErr != nil {
+		t.Fatalf("local error = %v, transport error = %v", localErr, wireErr)
+	}
+	if request, err := readFrame(&stream); err != nil || request.Operation != "patch" {
+		t.Fatalf("next request after disk failure = %#v, %v", request, err)
+	}
+}
+
+func TestWorkerKeepsCheckoutOnBrokenVerifyUpload(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	var requests, archive bytes.Buffer
+	if err := tar.NewWriter(&archive).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(&requests, frame{Operation: "load", Size: int64(archive.Len())}, &archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(&requests, frame{Operation: "run", Command: "echo edited > note"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHeader(&requests, frame{Operation: "verify", Size: 123, Command: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	requests.WriteByte(0) // Only the first byte of the chunk header reached the guest.
+	port := struct {
+		io.ReadCloser
+		io.Writer
+	}{io.NopCloser(&requests), io.Discard}
+	var log bytes.Buffer
+	if err := serve(context.Background(), port, &log); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("broken upload returned %v", err)
+	}
+	notes, err := filepath.Glob(filepath.Join(root, "avi-worker-*", "checkout", "note"))
+	if err != nil || len(notes) != 1 || !strings.Contains(log.String(), filepath.Dir(notes[0])) {
+		t.Fatalf("retained checkout = %v, error = %v, log = %s", notes, err, &log)
+	}
+	if content, err := os.ReadFile(notes[0]); err != nil || string(content) != "edited\n" {
+		t.Fatalf("retained edit = %q, %v", content, err)
+	}
 }
 
 func guestSnapshotFiles(t *testing.T, ctx context.Context, client *Client) map[string]string {
@@ -291,7 +426,7 @@ func TestGuestTruncatedResponse(t *testing.T) {
 			if _, err := client.Run(ctx, "true"); err == nil {
 				t.Fatal("malformed output must fail the exchange")
 			}
-			if err := client.Ready(ctx); err == nil {
+			if err := client.Ready(ctx); !errors.Is(err, ErrConnectionBroken) {
 				t.Fatal("a malformed exchange must close the connection")
 			}
 		})

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"avi/internal/gitjob"
 	"avi/internal/vmproto"
@@ -23,13 +24,11 @@ type liveGuest interface {
 // The VM tool bridge serializes requests. Each completed command publishes
 // its file changes before Claude receives the result, including failed commands.
 type liveWorktree struct {
-	guest       liveGuest
-	mirror      *gitjob.Mirror
-	dir         string
-	scratch     string
-	out         string
-	log         io.Writer
-	reviewReady bool // The pending versions have a published review artifact.
+	guest    liveGuest
+	mirror   *gitjob.Mirror
+	scratch  string
+	out      string
+	reviewID string // Basename of the published artifact for the current conflicts.
 }
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
@@ -41,11 +40,26 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 		}
 	}
 	result, err := w.guest.Run(ctx, command)
-	return result, errors.Join(err, w.publish(ctx))
+	// A command that consumes its entire budget may still have made edits.
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	return result, errors.Join(err, w.publish(publishCtx))
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
-	if err := w.publish(ctx); err != nil {
+	// Keep the pre-verification VM snapshot on the artifact filesystem until
+	// the upload finishes. It can still be recovered if the VM disconnects.
+	guestArchive, err := w.guestSnapshot(ctx, w.out)
+	if err != nil {
+		return vmproto.Result{}, err
+	}
+	keepGuestArchive := false
+	defer func() {
+		if !keepGuestArchive {
+			os.Remove(guestArchive)
+		}
+	}()
+	if err := w.publishArchive(ctx, guestArchive); err != nil {
 		return vmproto.Result{}, err
 	}
 	if command == "" {
@@ -57,17 +71,21 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	}
 	defer os.RemoveAll(dir)
 	archive := filepath.Join(dir, "worktree.tar")
-	if err := gitjob.Snapshot(ctx, w.dir, archive, w.log, w.scratch, w.out); err != nil {
+	if err := w.mirror.SnapshotWorktree(ctx, archive); err != nil {
 		return vmproto.Result{}, fmt.Errorf("snapshot worktree for verification: %w", err)
 	}
 	result, err := w.guest.Verify(ctx, archive, command)
+	if errors.Is(err, vmproto.ErrConnectionBroken) {
+		keepGuestArchive = true
+		return result, fmt.Errorf("%w; the VM worktree before verification is saved at %q", err, guestArchive)
+	}
 	if err != nil || ctx.Err() != nil {
 		return result, errors.Join(err, ctx.Err())
 	}
 	// The editor can save again while tests run in the independent checkout.
 	// Only report a current result if the tested inputs still match.
 	current := filepath.Join(dir, "after-tests.tar")
-	if err := gitjob.Snapshot(ctx, w.dir, current, w.log, w.scratch, w.out); err != nil {
+	if err := w.mirror.SnapshotWorktree(ctx, current); err != nil {
 		return result, fmt.Errorf("recheck worktree after verification: %w", err)
 	}
 	before, err := fileDigest(archive)
@@ -94,16 +112,16 @@ func fileDigest(path string) ([sha256.Size]byte, error) {
 	return digest, err
 }
 
-func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool) (vmproto.Result, error) {
-	if w.mirror.HasConflicts() && !w.reviewReady {
-		// A previous review could not be saved. Show a fresh comparison
-		// before accepting a decision for those files.
-		if err := w.publish(ctx); err != nil {
-			return vmproto.Result{}, err
-		}
-		return vmproto.Result{Output: "No pending file conflicts."}, nil
+func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, reviewID string) (vmproto.Result, error) {
+	if !w.mirror.HasConflicts() {
+		return vmproto.Result{}, fmt.Errorf("no pending conflict for %q", path)
 	}
-	archive, err := w.guestSnapshot(ctx)
+	if w.reviewID == "" || reviewID != w.reviewID {
+		// A publication can replace the pending versions between the user's
+		// decision and the tool call. Show the current review before retrying.
+		return vmproto.Result{}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), w.publish(ctx))
+	}
+	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
 		return vmproto.Result{}, err
 	}
@@ -126,11 +144,15 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool) 
 }
 
 func (w *liveWorktree) publish(ctx context.Context) error {
-	archive, err := w.guestSnapshot(ctx)
+	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(archive)
+	return w.publishArchive(ctx, archive)
+}
+
+func (w *liveWorktree) publishArchive(ctx context.Context, archive string) error {
 	review, err := w.applyAndReview(ctx, archive)
 	if review != "" {
 		return errors.Join(err, errors.New(review))
@@ -145,7 +167,7 @@ func (w *liveWorktree) applyAndReview(ctx context.Context, archive string) (stri
 }
 
 func (w *liveWorktree) conflictReview(ctx context.Context, archive string, paths []string) (string, error) {
-	w.reviewReady = false
+	w.reviewID = ""
 	if len(paths) == 0 {
 		return "", nil
 	}
@@ -164,20 +186,21 @@ func (w *liveWorktree) conflictReview(ctx context.Context, archive string, paths
 	if err != nil {
 		return "", fmt.Errorf("read conflict review: %w", err)
 	}
-	path := filepath.Join(w.out, fmt.Sprintf("review-%x.diff", digest))
+	id := fmt.Sprintf("review-%x.diff", digest)
+	path := filepath.Join(w.out, id)
 	if err := os.Rename(file.Name(), path); err != nil {
 		return "", fmt.Errorf("publish conflict review: %w", err)
 	}
-	w.reviewReady = true
+	w.reviewID = id
 	descriptions := make([]string, len(paths))
 	for i, path := range paths {
 		descriptions[i] = w.mirror.DescribeConflict(path)
 	}
-	return fmt.Sprintf("Worktree conflict in %s. The worktree keeps the host version of these paths. Show the user the host-to-VM diff at %q and ask which version to keep.", strings.Join(descriptions, ", "), path), nil
+	return fmt.Sprintf("Worktree conflict in %s. The worktree keeps the host version of these paths. Show the user the host-to-VM diff at %q and ask which version to keep. Pass %q as the review argument for that decision.", strings.Join(descriptions, ", "), path, id), nil
 }
 
-func (w *liveWorktree) guestSnapshot(ctx context.Context) (string, error) {
-	file, err := os.CreateTemp(w.scratch, "guest-*.tar")
+func (w *liveWorktree) guestSnapshot(ctx context.Context, dir string) (string, error) {
+	file, err := os.CreateTemp(dir, "guest-*.tar")
 	if err != nil {
 		return "", err
 	}

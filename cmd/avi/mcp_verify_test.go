@@ -22,8 +22,8 @@ func (v *recordingVM) Verify(_ context.Context, command string) (vmproto.Result,
 	return vmproto.Result{ExitCode: 1, Output: "test failed in combined tree"}, nil
 }
 
-func (v *recordingVM) Resolve(_ context.Context, path string, keepHost bool) (vmproto.Result, error) {
-	v.command = path
+func (v *recordingVM) Resolve(_ context.Context, path string, keepHost bool, reviewID string) (vmproto.Result, error) {
+	v.command = path + " " + reviewID
 	if keepHost {
 		return vmproto.Result{Output: "kept host version"}, nil
 	}
@@ -80,7 +80,7 @@ func TestMCPResolvesOneConflict(t *testing.T) {
 		t.Run(tc.choice, func(t *testing.T) {
 			runner := &recordingVM{}
 			params, err := json.Marshal(map[string]any{
-				"name": "resolve", "arguments": map[string]string{"path": "docs/file", "choice": tc.choice},
+				"name": "resolve", "arguments": map[string]string{"path": "docs/file", "choice": tc.choice, "review": "review-example.diff"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -91,7 +91,7 @@ func TestMCPResolvesOneConflict(t *testing.T) {
 			}
 			result := raw.(map[string]any)
 			message := result["content"].([]map[string]string)[0]["text"]
-			if runner.command != "docs/file" || result["isError"] != false || !strings.Contains(message, tc.want) {
+			if runner.command != "docs/file review-example.diff" || result["isError"] != false || !strings.Contains(message, tc.want) {
 				t.Fatalf("path %q, result %v", runner.command, result)
 			}
 		})
@@ -103,10 +103,11 @@ func TestMCPRejectsInvalidToolArguments(t *testing.T) {
 		`{"name":"verify","arguments":{}}`,
 		`{"name":"verify","arguments":{"command":null}}`,
 		`{"name":"run","arguments":{"command":""}}`,
-		`{"name":"resolve","arguments":{"path":"../other","choice":"host"}}`,
-		`{"name":"resolve","arguments":{"path":"/path","choice":"vm"}}`,
-		`{"name":"resolve","arguments":{"path":"file"}}`,
-		`{"name":"resolve","arguments":{"path":"file","choice":"either"}}`,
+		`{"name":"resolve","arguments":{"path":"../other","choice":"host","review":"r"}}`,
+		`{"name":"resolve","arguments":{"path":"/path","choice":"vm","review":"r"}}`,
+		`{"name":"resolve","arguments":{"path":"file","review":"r"}}`,
+		`{"name":"resolve","arguments":{"path":"file","choice":"either","review":"r"}}`,
+		`{"name":"resolve","arguments":{"path":"file","choice":"host"}}`,
 	} {
 		_, err := vmToolRequest(context.Background(), mcpRequest{Method: "tools/call", Params: json.RawMessage(params)}, &recordingVM{}, io.Discard)
 		if err == nil || err.Code != -32602 {

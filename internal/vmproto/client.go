@@ -13,6 +13,10 @@ import (
 
 const commandCancelGrace = 4 * time.Second
 
+// ErrConnectionBroken means the guest stream is no longer usable, including
+// for a final snapshot or patch.
+var ErrConnectionBroken = errors.New("guest connection lost")
+
 // Client exchanges sequential requests with one guest worker.
 type Client struct {
 	conn   net.Conn
@@ -120,6 +124,8 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 	if err := c.Ready(ctx); err != nil {
 		return frame{}, err
 	}
+	var sourceErr error
+	sink := drainingWriter{dst: w}
 	err = c.useConn(ctx, func() error {
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
@@ -143,13 +149,31 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			if f.Operation != request.Operation {
 				return fmt.Errorf("received guest %q response for %q", f.Operation, request.Operation)
 			}
-			if err := readBody(c.conn, w, f.Size, limit); err != nil {
+			if err := readBody(c.conn, &sink, f.Size, limit); err != nil {
 				return fmt.Errorf("read guest %s response body: %w", request.Operation, err)
 			}
 			response = f
 			return nil
 		}
-		if request.Operation == "run" || request.Operation == "verify" {
+		if request.Operation == "verify" {
+			// Finish the in-flight chunk, then send an abort marker if canceled.
+			// A write failure beyond the grace period is a transport failure.
+			err := c.commandIO(ctx, func() error {
+				return c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace))
+			}, func() error {
+				if err := writeHeader(c.conn, request); err != nil {
+					return err
+				}
+				var wireErr error
+				sourceErr, wireErr = sendVerifyChunks(ctx, c.conn, body, request.Size)
+				return wireErr
+			})
+			if err != nil {
+				return fmt.Errorf("send verification snapshot: %w", err)
+			}
+			return c.finishRun(ctx, receive)
+		}
+		if request.Operation == "run" {
 			if err := c.withDeadline(ctx, send); err != nil {
 				return err
 			}
@@ -165,7 +189,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 	if err == nil && response.Error != "" {
 		err = fmt.Errorf("guest %s: %s", request.Operation, response.Error)
 	}
-	return response, err
+	return response, errors.Join(sourceErr, sink.err, err)
 }
 
 func (c *Client) useConn(ctx context.Context, operation func() error) error {
@@ -187,8 +211,9 @@ func (c *Client) useConn(ctx context.Context, operation func() error) error {
 			err = errors.Join(ctx.Err(), err)
 		}
 		// A failed transfer may have consumed only part of a frame.
-		c.broken = err
+		c.broken = errors.Join(ErrConnectionBroken, err)
 		_ = c.conn.Close()
+		return c.broken
 	}
 	return err
 }
@@ -201,13 +226,9 @@ func (c *Client) withDeadline(ctx context.Context, operation func() error) error
 }
 
 func (c *Client) finishRun(ctx context.Context, receive func() error) error {
-	deadline, ok := ctx.Deadline()
-	if ok {
-		deadline = deadline.Add(commandCancelGrace)
-	}
 	// Drain the command's response even if its caller has canceled. A
 	// complete exchange leaves the connection available to collect a patch.
-	return c.boundedIO(ctx, deadline, func() error {
+	return c.commandIO(ctx, func() error {
 		if err := c.conn.SetDeadline(time.Now().Add(commandCancelGrace)); err != nil {
 			return err
 		}
@@ -216,6 +237,14 @@ func (c *Client) finishRun(ctx context.Context, receive func() error) error {
 		}
 		return nil
 	}, receive)
+}
+
+func (c *Client) commandIO(ctx context.Context, interrupt, operation func() error) error {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		deadline = deadline.Add(commandCancelGrace)
+	}
+	return c.boundedIO(ctx, deadline, interrupt, operation)
 }
 
 func (c *Client) boundedIO(ctx context.Context, deadline time.Time, interrupt, operation func() error) error {

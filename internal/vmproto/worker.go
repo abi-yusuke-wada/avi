@@ -54,8 +54,15 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(root)
 	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log}
+	keepCheckout := false
+	defer func() {
+		if keepCheckout {
+			fmt.Fprintf(log, "verification transport failed; retained guest checkout at %s\n", g.checkout)
+		} else {
+			os.RemoveAll(root)
+		}
+	}()
 	if err := writeFrame(port, frame{Operation: "ready", Version: protocolVersion}, nil); err != nil {
 		return fmt.Errorf("notify host worker is ready: %w", err)
 	}
@@ -96,7 +103,22 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 		// Consume an archive on the frame-reading goroutine. Once it is on
 		// disk the worker may read a cancel frame while the command runs.
 		var archive string
-		if request.Operation == "load" || request.Operation == "verify" {
+		if request.Operation == "verify" {
+			var localErr error
+			archive, localErr, err = receiveVerifyArchive(port, g.root, request.Size)
+			if err != nil {
+				keepCheckout = g.baseline != ""
+				return fmt.Errorf("read verification upload: %w", errors.Join(err, localErr))
+			}
+			if localErr != nil {
+				err := writeFrame(port, frame{Operation: "verify", ExitCode: -1, Error: localErr.Error()}, nil)
+				if err != nil {
+					keepCheckout = g.baseline != ""
+					return fmt.Errorf("report verification upload failure: %w", err)
+				}
+				continue
+			}
+		} else if request.Operation == "load" {
 			archive, err = receiveArchive(port, g.root, request.Size)
 			if err != nil {
 				return err

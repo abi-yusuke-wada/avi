@@ -25,6 +25,17 @@ func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer, exclu
 	return err
 }
 
+// SnapshotWorktree includes files shared during this session even if they
+// became ignored since publication. It reads the current host versions.
+func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error {
+	paths := make([]string, 0, len(m.published))
+	for name := range m.published {
+		paths = append(paths, name)
+	}
+	_, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes)
+	return err
+}
+
 // SnapshotKeeping also includes existing paths published in the previous snapshot.
 // On the first call, pass nil to seed the set from the VM's starting commit.
 // Use the returned manifest only after a successful export.
@@ -45,9 +56,21 @@ func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log
 // errHostChanged; retry briefly so the caller gets a consistent archive.
 const snapshotAttempts = 3
 
-func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) (included []string, err error) {
+func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) ([]string, error) {
+	top, err := gitOutput(ctx, dir, log, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, fmt.Errorf("find repository root: %w", err)
+	}
+	excludes, err := repositoryExclusions(ctx, top, log, excludeDirs)
+	if err != nil {
+		return nil, err
+	}
+	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes)
+}
+
+func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string) ([]string, error) {
 	for attempt := 1; ; attempt++ {
-		included, err = writeSnapshotOnce(ctx, dir, archivePath, log, previous, excludeDirs)
+		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes)
 		if err == nil || !errors.Is(err, errHostChanged) || attempt == snapshotAttempts || ctx.Err() != nil {
 			return included, err
 		}
@@ -55,15 +78,7 @@ func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, 
 	}
 }
 
-func writeSnapshotOnce(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) (included []string, err error) {
-	top, err := gitOutput(ctx, dir, log, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, fmt.Errorf("find repository root: %w", err)
-	}
-	excludes, err := snapshotExclusions(top, excludeDirs)
-	if err != nil {
-		return nil, err
-	}
+func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string) (included []string, err error) {
 	names, err := snapshotNames(ctx, top, log, excludes, previous)
 	if err != nil {
 		return nil, err
@@ -153,7 +168,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	}
 	files := make(map[string]struct{})
 	for _, name := range previous {
-		files[name] = struct{}{}
+		if !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
+			files[name] = struct{}{}
+		}
 	}
 	for _, entry := range strings.Split(strings.TrimSuffix(tracked, "\x00"), "\x00") {
 		if entry == "" {
@@ -218,12 +235,21 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	if err != nil {
 		return false, err
 	}
+	return archiveSnapshotEntry(ctx, writer, source, name, info)
+}
+
+// info is the version selected for this archive. If the entry is replaced
+// between Lstat and the open, discard the archive and list the worktree again.
+func archiveSnapshotEntry(ctx context.Context, writer *tar.Writer, source, name string, info fs.FileInfo) (bool, error) {
 	if info.IsDir() {
 		return false, nil // A tracked file was replaced with a directory.
 	}
 	switch {
 	case info.Mode()&os.ModeSymlink != 0:
 		target, err := os.Readlink(source)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
+			return false, errHostChanged
+		}
 		if err != nil {
 			return false, err
 		}
@@ -238,6 +264,9 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 		return false, fmt.Errorf("unsupported file type %s", info.Mode().Type())
 	}
 	file, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+		return false, errHostChanged
+	}
 	if err != nil {
 		return false, err
 	}
@@ -417,6 +446,7 @@ func excludedSnapshotPath(name string) bool {
 			return true
 		}
 		if strings.HasPrefix(part, ".env.") || strings.HasSuffix(part, ".env") || strings.HasSuffix(part, ".key") ||
+			strings.HasPrefix(part, ".avi-held-") || strings.HasPrefix(part, ".avi-sync-") ||
 			strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") {
 			return true
 		}

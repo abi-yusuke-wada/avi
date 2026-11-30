@@ -9,12 +9,13 @@ import (
 )
 
 const (
-	protocolVersion = 1
+	protocolVersion = 2
 	maxHeader       = 256 << 10
 	maxCommand      = 32 << 10
 	maxOutput       = 256 << 10
 	maxArchive      = 2 << 30
 	maxPatch        = 256 << 20
+	verifyChunkSize = 64 << 10
 )
 
 type frame struct {
@@ -55,12 +56,44 @@ func readBody(r io.Reader, w io.Writer, size, limit int64) error {
 	return err
 }
 
+// A local destination may run out of space while a frame is being received.
+// Remember the failure and consume the rest so the next frame stays aligned.
+type drainingWriter struct {
+	dst io.Writer
+	err error
+}
+
+func (w *drainingWriter) Write(buf []byte) (int, error) {
+	if w.err == nil {
+		n, err := w.dst.Write(buf)
+		w.err = err
+		if n != len(buf) && err == nil {
+			w.err = io.ErrShortWrite
+		}
+	}
+	return len(buf), nil
+}
+
 func writeFrame(w io.Writer, f frame, body io.Reader) error {
+	if f.Size != 0 && body == nil {
+		return fmt.Errorf("missing outgoing VM frame body")
+	}
+	if err := writeHeader(w, f); err != nil {
+		return err
+	}
+	if f.Size != 0 {
+		_, err := io.CopyN(w, body, f.Size)
+		return err
+	}
+	return nil
+}
+
+func writeHeader(w io.Writer, f frame) error {
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	if len(data) > maxHeader || f.Size < 0 || (f.Size != 0 && body == nil) {
+	if len(data) > maxHeader || f.Size < 0 {
 		return fmt.Errorf("invalid outgoing VM frame")
 	}
 	var size [4]byte
@@ -68,11 +101,6 @@ func writeFrame(w io.Writer, f frame, body io.Reader) error {
 	if _, err := io.Copy(w, bytes.NewReader(size[:])); err != nil {
 		return err
 	}
-	if _, err := io.Copy(w, bytes.NewReader(data)); err != nil {
-		return err
-	}
-	if f.Size != 0 {
-		_, err = io.CopyN(w, body, f.Size)
-	}
+	_, err = io.Copy(w, bytes.NewReader(data))
 	return err
 }

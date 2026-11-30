@@ -209,7 +209,7 @@ func (c *claudeSession) chat(ctx context.Context, prompt string, stdin io.Reader
 		"Avi reflects changes in the user's working tree after each command and saves a patch when the session ends. The user may edit the host files while you work. " +
 		"Before reporting a task with edits complete, call mcp__avi__verify with the relevant test command to check the combined working tree. If there is no applicable test, pass an empty command to check for conflicts. " +
 		"If Avi reports a file conflict, give the user the host review artifact path returned by Avi so they can open the diff. If the comparison changes, show the new artifact and ask again. For conflicts and verification failures, wait for the user's instructions before making more edits. " +
-		"Use mcp__avi__resolve for each reported conflicting path only when the user expressly chooses the host or VM version. If their choice is unclear, ask. Keeping the host version leaves the active VM unchanged."
+		"Use mcp__avi__resolve for each reported conflicting path only when the user expressly chooses the host or VM version. Pass the review filename from the comparison the user approved. If their choice is unclear, ask. Keeping the host version leaves the active VM unchanged."
 	cmd := c.command(ctx,
 		"--restricted", "--tools", "", "--strict-mcp-config", "--mcp-config", config,
 		"--settings", settings, "--allowedTools", "mcp__avi__run", "mcp__avi__verify",

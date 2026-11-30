@@ -19,7 +19,7 @@ import (
 type vmToolRunner interface {
 	Run(context.Context, string) (vmproto.Result, error)
 	Verify(context.Context, string) (vmproto.Result, error)
-	Resolve(ctx context.Context, path string, keepHost bool) (vmproto.Result, error)
+	Resolve(ctx context.Context, path string, keepHost bool, reviewID string) (vmproto.Result, error)
 }
 
 func serveVMTools(ctx context.Context, socket string, runner vmToolRunner, log io.Writer) (func(), error) {
@@ -129,8 +129,9 @@ func vmToolRequest(ctx context.Context, request mcpRequest, runner vmToolRunner,
 					"type": "object", "properties": map[string]any{
 						"path":   map[string]string{"type": "string", "description": "Conflicting path relative to the repository root"},
 						"choice": map[string]any{"type": "string", "enum": []string{"host", "vm"}},
+						"review": map[string]string{"type": "string", "description": "Review filename returned by Avi for the exact diff the user approved"},
 					},
-					"required": []string{"path", "choice"}, "additionalProperties": false,
+					"required": []string{"path", "choice", "review"}, "additionalProperties": false,
 				},
 			},
 		}}, nil
@@ -148,6 +149,7 @@ func callVMTool(ctx context.Context, runner vmToolRunner, raw json.RawMessage, l
 			Command *string `json:"command"`
 			Path    string  `json:"path"`
 			Choice  string  `json:"choice"`
+			Review  string  `json:"review"`
 		} `json:"arguments"`
 	}
 	if err := json.Unmarshal(raw, &params); err != nil {
@@ -172,11 +174,11 @@ func callVMTool(ctx context.Context, runner vmToolRunner, raw json.RawMessage, l
 		fmt.Fprintf(log, "Verify working tree: %s\n", *args.Command)
 		result, err = runner.Verify(ctx, *args.Command)
 	case "resolve":
-		if !fs.ValidPath(args.Path) || args.Path == "." || (args.Choice != "host" && args.Choice != "vm") {
-			return nil, &mcpError{-32602, "resolve requires a repository-relative path and a choice of host or vm"}
+		if !fs.ValidPath(args.Path) || args.Path == "." || (args.Choice != "host" && args.Choice != "vm") || args.Review == "" {
+			return nil, &mcpError{-32602, "resolve requires a repository-relative path, a choice of host or vm, and the approved review filename"}
 		}
-		fmt.Fprintf(log, "Resolve %q: keep %s\n", args.Path, args.Choice)
-		result, err = runner.Resolve(ctx, args.Path, args.Choice == "host")
+		fmt.Fprintf(log, "Resolve %q: keep %s (review %q)\n", args.Path, args.Choice, args.Review)
+		result, err = runner.Resolve(ctx, args.Path, args.Choice == "host", args.Review)
 	default:
 		return nil, &mcpError{-32602, "unknown VM tool"}
 	}

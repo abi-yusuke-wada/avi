@@ -142,7 +142,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	if err := client.Load(ctx, archive, opts.flake); err != nil {
 		return fmt.Errorf("load repository in VM: %w", err)
 	}
-	worktree := &liveWorktree{guest: client, mirror: mirror, dir: ".", scratch: scratch, out: out, log: runLog}
+	worktree := &liveWorktree{guest: client, mirror: mirror, scratch: scratch, out: out}
 	defer func() {
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
