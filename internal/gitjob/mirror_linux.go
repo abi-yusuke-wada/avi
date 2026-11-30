@@ -1,0 +1,670 @@
+package gitjob
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"sort"
+	"strings"
+	"syscall"
+)
+
+// Mirror keeps the last VM version accepted for each working-tree file.
+// Its caller serializes operations.
+type Mirror struct {
+	root     string
+	log      io.Writer
+	excludes []string
+	base     map[string]fileVersion
+	pending  map[string]mirrorConflict
+}
+
+type fileVersion struct {
+	kind       byte // Zero denotes a missing file.
+	executable fs.FileMode
+	digest     [sha256.Size]byte
+	target     string
+}
+
+type mirrorConflict struct{ host, guest fileVersion }
+
+type mirrorEntry struct {
+	version      fileVersion
+	offset, size int64
+}
+
+func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, reservedDirs ...string) (*Mirror, error) {
+	root, err := gitOutput(ctx, dir, log, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, err
+	}
+	excludes, err := snapshotExclusions(root, reservedDirs)
+	if err != nil {
+		return nil, err
+	}
+	archive, err := os.Open(baselineArchive)
+	if err != nil {
+		return nil, err
+	}
+	defer archive.Close()
+	entries, err := readMirrorArchive(ctx, archive, excludes)
+	if err != nil {
+		return nil, err
+	}
+	base := make(map[string]fileVersion, len(entries))
+	for name, entry := range entries {
+		base[name] = entry.version
+	}
+	return &Mirror{root: root, log: log, excludes: excludes, base: base, pending: make(map[string]mirrorConflict)}, nil
+}
+
+// readMirrorArchive validates the complete input before any worktree changes.
+// The payload of each regular entry is contiguous in Avi's uncompressed tar.
+// Record its physical offset so changed files can be read directly afterward.
+func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[string]mirrorEntry, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// tar.Reader accepts EOF at a header boundary. A partial listing must not
+	// be interpreted as deletions; tar.Writer.Close emits two zero blocks.
+	var trailer [1024]byte
+	if info.Size() < int64(len(trailer)) || info.Size()%512 != 0 {
+		return nil, errors.New("incomplete worktree snapshot")
+	}
+	if _, err := f.ReadAt(trailer[:], info.Size()-int64(len(trailer))); err != nil {
+		return nil, err
+	}
+	if trailer != [1024]byte{} {
+		return nil, errors.New("missing worktree snapshot trailer")
+	}
+	source := io.NewSectionReader(f, 0, info.Size())
+	t := tar.NewReader(snapshotReader{ctx, source})
+	entries := make(map[string]mirrorEntry)
+	var payloadEnd int64
+	for {
+		h, err := t.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := checkSnapshotPath(h.Name); err != nil {
+			return nil, err
+		}
+		// tar.Reader expands sparse entries; their logical data is not a
+		// contiguous slice of the archive. Snapshot never emits these.
+		for key := range h.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") || key == "SCHILY.realsize" {
+				return nil, fmt.Errorf("sparse snapshot file %q is unsupported", h.Name)
+			}
+		}
+		offset, err := source.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		if h.Size < 0 || h.Size > info.Size()-int64(len(trailer))-offset {
+			return nil, fmt.Errorf("archive file %q exceeds snapshot size", h.Name)
+		}
+		payloadEnd = offset + h.Size
+		if excludedFromSession(h.Name, excludes) {
+			continue
+		}
+		if _, dup := entries[h.Name]; dup {
+			return nil, fmt.Errorf("duplicate archive path %q", h.Name)
+		}
+		e := mirrorEntry{offset: offset}
+		switch h.Typeflag {
+		case tar.TypeReg, tar.TypeRegA:
+			e.version.kind = tar.TypeReg
+			e.version.executable = fs.FileMode(h.Mode) & 0111
+			hash := sha256.New()
+			e.size, err = io.Copy(hash, t)
+			if err != nil {
+				return nil, err
+			}
+			copy(e.version.digest[:], hash.Sum(nil))
+			if e.size != h.Size {
+				return nil, fmt.Errorf("incomplete payload for %q", h.Name)
+			}
+		case tar.TypeSymlink:
+			if err := checkSnapshotLink(h.Name, h.Linkname); err != nil {
+				return nil, err
+			}
+			e.version.kind = tar.TypeSymlink
+			e.version.target = h.Linkname
+		default:
+			return nil, fmt.Errorf("unsupported archive entry type %d for %q", h.Typeflag, h.Name)
+		}
+		entries[h.Name] = e
+	}
+	// Require the trailer immediately after the last entry. In particular,
+	// zero bytes inside a file cannot stand in for a missing trailer.
+	trailerOffset := (payloadEnd + 511) / 512 * 512
+	if trailerOffset+int64(len(trailer)) != info.Size() {
+		return nil, errors.New("invalid worktree snapshot trailer position")
+	}
+	for name := range entries {
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			if _, ok := entries[dir]; ok {
+				return nil, fmt.Errorf("archive file %q also used as a directory", dir)
+			}
+		}
+	}
+	return entries, ctx.Err()
+}
+
+// Apply installs completed VM changes in the host worktree without writing to
+// the Git index. A path with an overlapping local edit remains pending.
+func (m *Mirror) Apply(ctx context.Context, archive string) ([]string, error) {
+	return m.reconcile(ctx, archive, "", false)
+}
+
+// Resolve accepts a user decision for the exact host and VM versions observed
+// at the last conflict. Keep-host consumes only this VM change.
+func (m *Mirror) Resolve(ctx context.Context, archive, name string, keepHost bool) ([]string, error) {
+	if _, ok := m.pending[name]; !ok {
+		return m.conflicts(), fmt.Errorf("no pending conflict for %q", name)
+	}
+	return m.reconcile(ctx, archive, name, keepHost)
+}
+
+func (m *Mirror) HasConflicts() bool {
+	return len(m.pending) != 0
+}
+
+func (m *Mirror) conflicts() []string {
+	var names []string
+	for name := range m.pending {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// DescribeConflict reports what happened on each side of a pending file.
+func (m *Mirror) DescribeConflict(name string) string {
+	c := m.pending[name]
+	change := func(v fileVersion) string {
+		switch {
+		case v.kind == '!':
+			return "path unavailable for reflection"
+		case v == m.base[name]:
+			return "unchanged"
+		case v.kind == 0:
+			return "deleted"
+		case m.base[name].kind == 0:
+			return "added"
+		default:
+			return "edited"
+		}
+	}
+	description := fmt.Sprintf("%q (worktree: %s, VM: %s", name, change(c.host), change(c.guest))
+	if RequiresHostReview(name) {
+		description += "; host tools may run this file, so the user must review the VM version"
+	}
+	return description + ")"
+}
+
+// RequiresHostReview reports paths that host tools can execute without an
+// explicit action: direnv reevaluates Nix files and .envrc, and agent, editor,
+// dev container and Git hook settings can run commands. VM changes to these
+// paths are reported as conflicts instead of being reflected automatically.
+func RequiresHostReview(name string) bool {
+	parts := strings.Split(strings.ToLower(name), "/")
+	for _, dir := range parts[:len(parts)-1] {
+		switch dir {
+		case ".claude", ".codex", ".gemini", ".cursor", ".vscode", ".idea", ".devcontainer", ".direnv", ".husky", ".githooks":
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	switch base {
+	case ".mcp.json", "devenv.yaml", "devenv.lock", "flake.lock", ".pre-commit-config.yaml",
+		"lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml", "mise.toml", ".mise.toml", ".tool-versions":
+		return true
+	}
+	return strings.HasPrefix(base, ".envrc") || strings.HasSuffix(base, ".nix")
+}
+
+func (m *Mirror) record(name string, version fileVersion) {
+	delete(m.pending, name)
+	if version.kind == 0 {
+		delete(m.base, name)
+	} else {
+		m.base[name] = version
+	}
+}
+
+func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepHost bool) ([]string, error) {
+	contents, err := os.Open(archive)
+	if err != nil {
+		return m.conflicts(), err
+	}
+	defer contents.Close()
+	want, err := readMirrorArchive(ctx, contents, m.excludes)
+	if err != nil {
+		return m.conflicts(), err
+	}
+	root, err := os.Open(m.root)
+	if err != nil {
+		return m.conflicts(), err
+	}
+	defer root.Close()
+	if resolving != "" {
+		guest := want[resolving]
+		host, err := m.observeHost(ctx, root, resolving)
+		if err != nil {
+			return m.conflicts(), err
+		}
+		current := mirrorConflict{host, guest.version}
+		if current != m.pending[resolving] {
+			m.pending[resolving] = current
+			return m.conflicts(), fmt.Errorf("%q changed since the conflict was reported; review it again", resolving)
+		}
+		if !keepHost {
+			if err := m.applyFile(ctx, root, resolving, host, guest, contents); err != nil {
+				return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
+			}
+		}
+		m.record(resolving, guest.version)
+		return m.conflicts(), nil
+	}
+
+	for name := range m.pending {
+		if m.base[name] == want[name].version {
+			delete(m.pending, name)
+		}
+	}
+	var names []string
+	for name := range m.base {
+		if _, ok := want[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	// Remove old entries before additions so file/directory replacements work.
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	deletes := len(names)
+	for name, e := range want {
+		if m.base[name] != e.version {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names[deletes:])
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return m.conflicts(), err
+		}
+		e := want[name]
+		if RequiresHostReview(name) {
+			host, err := m.observeHost(ctx, root, name)
+			if err != nil {
+				return m.conflicts(), err
+			}
+			if host == e.version {
+				m.record(name, e.version)
+			} else {
+				m.pending[name] = mirrorConflict{host, e.version}
+			}
+			continue
+		}
+		err := m.applyFile(ctx, root, name, m.base[name], e, contents)
+		if errors.Is(err, errHostChanged) {
+			host, err := m.observeHost(ctx, root, name)
+			if err != nil {
+				return m.conflicts(), err
+			}
+			m.pending[name] = mirrorConflict{host, e.version}
+			continue
+		}
+		if err != nil {
+			return m.conflicts(), fmt.Errorf("reflect VM change to %q: %w", name, err)
+		}
+		m.record(name, e.version)
+	}
+	return m.conflicts(), nil
+}
+
+var errHostChanged = errors.New("host path changed")
+
+// mirrorParent pins every ancestor without traversing symlinks and refuses to
+// enter a nested checkout. The caller closes the result unless it is root.
+func mirrorParent(root *os.File, name string, create bool) (*os.File, error) {
+	parent := root
+	if path.Dir(name) == "." {
+		return parent, nil
+	}
+	for _, part := range strings.Split(path.Dir(name), "/") {
+		fd, err := syscall.Openat(int(parent.Fd()), part, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if create && errors.Is(err, fs.ErrNotExist) {
+			e := syscall.Mkdirat(int(parent.Fd()), part, 0755)
+			if e == nil || errors.Is(e, fs.ErrExist) {
+				fd, err = syscall.Openat(int(parent.Fd()), part, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			} else {
+				err = e
+			}
+		}
+		if parent != root {
+			parent.Close()
+		}
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			return nil, errHostChanged
+		}
+		if err != nil {
+			return nil, err
+		}
+		parent = os.NewFile(uintptr(fd), part)
+		_, err = os.Lstat(fmt.Sprintf("/proc/self/fd/%d/.git", fd))
+		if !errors.Is(err, fs.ErrNotExist) {
+			parent.Close()
+			if err == nil {
+				return nil, errHostChanged
+			}
+			return nil, err
+		}
+	}
+	return parent, nil
+}
+
+func (m *Mirror) observeHost(ctx context.Context, root *os.File, name string) (fileVersion, error) {
+	return m.observeHostTo(ctx, root, name, nil)
+}
+
+// observeHostTo optionally copies regular file contents as their version is checked.
+func (m *Mirror) observeHostTo(ctx context.Context, root *os.File, name string, out io.Writer) (fileVersion, error) {
+	parent, err := m.eligibleParent(ctx, root, name)
+	var current fileVersion
+	if err == nil && parent != nil {
+		if parent != root {
+			defer parent.Close()
+		}
+		current, _, err = hostVersionTo(ctx, fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)), out)
+	}
+	if errors.Is(err, errHostChanged) {
+		return fileVersion{kind: '!'}, nil
+	}
+	return current, err
+}
+
+func hostVersion(ctx context.Context, file string) (fileVersion, fs.FileMode, error) {
+	return hostVersionTo(ctx, file, nil)
+}
+
+func hostVersionTo(ctx context.Context, file string, out io.Writer) (fileVersion, fs.FileMode, error) {
+	var v fileVersion
+	info, err := os.Lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return v, 0, nil
+	}
+	if err != nil {
+		return v, 0, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		v.kind = tar.TypeSymlink
+		v.target, err = os.Readlink(file)
+		if changed := stillHostVersion(file, info); changed != nil {
+			return v, 0, changed
+		}
+		return v, info.Mode(), err
+	}
+	if !info.Mode().IsRegular() {
+		return v, 0, errHostChanged
+	}
+	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+		return v, 0, errHostChanged
+	}
+	if err != nil {
+		return v, 0, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return v, 0, err
+	}
+	if !sameHostVersion(info, opened) || !opened.Mode().IsRegular() {
+		return v, 0, errHostChanged
+	}
+	h := sha256.New()
+	var dst io.Writer = h
+	if out != nil {
+		dst = io.MultiWriter(h, out)
+	}
+	if _, err := io.Copy(dst, snapshotReader{ctx, f}); err != nil {
+		return v, 0, err
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return v, 0, err
+	}
+	if !sameHostVersion(opened, after) {
+		return v, 0, errHostChanged
+	}
+	// Editors can replace the directory entry while its old inode is open.
+	if err := stillHostVersion(file, opened); err != nil {
+		return v, 0, err
+	}
+	v.kind = tar.TypeReg
+	v.executable = opened.Mode().Perm() & 0111
+	copy(v.digest[:], h.Sum(nil))
+	return v, opened.Mode().Perm(), nil
+}
+
+func sameHostVersion(a, b fs.FileInfo) bool {
+	before := a.Sys().(*syscall.Stat_t)
+	after := b.Sys().(*syscall.Stat_t)
+	return os.SameFile(a, b) && before.Size == after.Size && before.Mtim == after.Mtim && before.Ctim == after.Ctim
+}
+
+func stillHostVersion(name string, expected fs.FileInfo) error {
+	current, err := os.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errHostChanged
+	}
+	if err != nil {
+		return err
+	}
+	if !sameHostVersion(expected, current) {
+		return errHostChanged
+	}
+	return nil
+}
+
+func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
+	// Git check-ignore consults both the current index (tracked files remain
+	// eligible) and the user's global, repository and per-directory ignores.
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "check-ignore", "--quiet", "--", "./"+name)
+	cmd.Dir, cmd.Stderr = m.root, m.log
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "GIT_") || strings.HasPrefix(v, "GIT_CONFIG_GLOBAL=") {
+			cmd.Env = append(cmd.Env, v)
+		}
+	}
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// eligibleParent checks the host's ignore and directory boundaries before
+// opening file contents. A nil parent means its directory does not exist yet.
+func (m *Mirror) eligibleParent(ctx context.Context, root *os.File, name string) (*os.File, error) {
+	parent, err := mirrorParent(root, name, false)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	ignored, err := m.ignored(ctx, name)
+	if err == nil && ignored {
+		err = errHostChanged
+	}
+	if err != nil {
+		if parent != nil && parent != root {
+			parent.Close()
+		}
+		return nil, err
+	}
+	return parent, nil
+}
+
+func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base fileVersion, want mirrorEntry, contents *os.File) error {
+	parent, err := m.eligibleParent(ctx, root, name)
+	if err != nil {
+		return err
+	}
+	if parent != nil && parent != root {
+		defer parent.Close()
+	}
+	var current fileVersion
+	var perm fs.FileMode
+	var dest string
+	if parent != nil {
+		dest = fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
+		current, perm, err = hostVersion(ctx, dest)
+		if err != nil {
+			return err
+		}
+	}
+	if current == want.version {
+		return nil
+	}
+	if current != base {
+		return errHostChanged
+	}
+	if parent == nil {
+		parent, err = mirrorParent(root, name, true)
+		if err != nil {
+			return err
+		}
+		defer parent.Close()
+		dest = fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
+	}
+	if want.version.kind == tar.TypeSymlink {
+		target := path.Clean(path.Join(path.Dir(name), want.version.target))
+		if excludedSnapshotPath(target) || excludedFromSession(target, m.excludes) {
+			return errHostChanged
+		}
+	}
+	var staged string
+	if want.version.kind != 0 {
+		staged, err = stageMirrorFile(ctx, path.Dir(dest), current, perm, want, contents)
+		if err != nil {
+			return err
+		}
+		defer syscall.Unlink(staged)
+	}
+	// A user may have edited or replaced the path while the VM contents
+	// were being prepared. Recheck immediately before publishing.
+	now, mode, err := hostVersion(ctx, dest)
+	if err != nil {
+		return err
+	}
+	if now != base || mode != perm {
+		return errHostChanged
+	}
+	visible, err := mirrorParent(root, name, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errHostChanged
+	}
+	if err != nil {
+		return err
+	}
+	if visible != root {
+		defer visible.Close()
+	}
+	parentInfo, err := parent.Stat()
+	if err != nil {
+		return err
+	}
+	visibleInfo, err := visible.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(parentInfo, visibleInfo) {
+		return errHostChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch {
+	case want.version.kind == 0:
+		if err := syscall.Unlink(dest); err != nil {
+			return err
+		}
+		pruneEmptyParents(root, name)
+	case base.kind == 0:
+		if err := os.Link(staged, dest); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return errHostChanged
+			}
+			return err
+		}
+	default:
+		return os.Rename(staged, dest)
+	}
+	return nil
+}
+
+// Prepare a sibling of the destination for atomic publication. Each operation
+// uses the pinned parent directly, including cleanup if copying fails.
+func stageMirrorFile(ctx context.Context, dir string, current fileVersion, perm fs.FileMode, want mirrorEntry, contents *os.File) (string, error) {
+	if want.version.kind == tar.TypeSymlink {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return "", err
+		}
+		staged := path.Join(dir, fmt.Sprintf(".avi-sync-%x", nonce))
+		return staged, os.Symlink(want.version.target, staged)
+	}
+	f, err := os.CreateTemp(dir, ".avi-sync-")
+	if err != nil {
+		return "", err
+	}
+	mode := perm & 0666
+	if current.kind != tar.TypeReg {
+		mode = 0600
+	}
+	hash := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, hash), snapshotReader{ctx, io.NewSectionReader(contents, want.offset, want.size)})
+	if err == nil && !bytes.Equal(hash.Sum(nil), want.version.digest[:]) {
+		err = errors.New("snapshot contents changed during reflection")
+	}
+	err = errors.Join(err, f.Chmod(mode|want.version.executable), f.Close())
+	if err != nil {
+		_ = syscall.Unlink(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// Remove only newly empty directories of a deleted file, deepest first.
+// Rmdir leaves symlinks and directories containing any host-only file intact.
+func pruneEmptyParents(root *os.File, name string) {
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		p, err := mirrorParent(root, dir, false)
+		if err != nil {
+			return
+		}
+		err = syscall.Rmdir(fmt.Sprintf("/proc/self/fd/%d/%s", p.Fd(), path.Base(dir)))
+		if p != root {
+			p.Close()
+		}
+		if err != nil {
+			return
+		}
+	}
+}

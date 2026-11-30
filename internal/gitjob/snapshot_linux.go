@@ -14,29 +14,69 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Snapshot archives the source repository's current working files, including
 // tracked files and unignored untracked files. Git metadata and recognized
 // credential paths are excluded. The source index and worktree are untouched.
-func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer) (err error) {
+func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer, excludeDirs ...string) error {
+	_, err := writeSnapshot(ctx, dir, archivePath, log, nil, excludeDirs)
+	return err
+}
+
+// SnapshotKeeping also includes existing paths published in the previous snapshot.
+// On the first call, pass nil to seed the set from the VM's starting commit.
+// Use the returned manifest only after a successful export.
+func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log io.Writer, previous []string) ([]string, error) {
+	if previous == nil {
+		list, err := gitOutput(ctx, dir, log, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", baseline)
+		if err != nil {
+			return nil, fmt.Errorf("list initial snapshot paths: %w", err)
+		}
+		if list != "" {
+			previous = strings.Split(strings.TrimSuffix(list, "\x00"), "\x00")
+		}
+	}
+	return writeSnapshot(ctx, dir, archivePath, log, previous, nil)
+}
+
+// An editor can save a file while it is being copied. That attempt fails with
+// errHostChanged; retry briefly so the caller gets a consistent archive.
+const snapshotAttempts = 3
+
+func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) (included []string, err error) {
+	for attempt := 1; ; attempt++ {
+		included, err = writeSnapshotOnce(ctx, dir, archivePath, log, previous, excludeDirs)
+		if err == nil || !errors.Is(err, errHostChanged) || attempt == snapshotAttempts || ctx.Err() != nil {
+			return included, err
+		}
+		time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+	}
+}
+
+func writeSnapshotOnce(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) (included []string, err error) {
 	top, err := gitOutput(ctx, dir, log, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return fmt.Errorf("find repository root: %w", err)
+		return nil, fmt.Errorf("find repository root: %w", err)
 	}
-	names, err := snapshotNames(ctx, top, log)
+	excludes, err := snapshotExclusions(top, excludeDirs)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	names, err := snapshotNames(ctx, top, log, excludes, previous)
+	if err != nil {
+		return nil, err
 	}
 	root, err := os.Open(top)
 	if err != nil {
-		return fmt.Errorf("open repository root: %w", err)
+		return nil, fmt.Errorf("open repository root: %w", err)
 	}
 	defer root.Close()
 
 	archive, err := os.OpenFile(archivePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("create repository snapshot: %w", err)
+		return nil, fmt.Errorf("create repository snapshot: %w", err)
 	}
 	writer := tar.NewWriter(archive)
 	defer func() {
@@ -45,15 +85,55 @@ func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer) (err 
 			os.Remove(archivePath)
 		}
 	}()
+	included = names[:0]
 	for _, name := range names {
-		if err := archiveFile(ctx, writer, root, name); err != nil {
-			return fmt.Errorf("snapshot %q: %w", name, err)
+		written, err := archiveFile(ctx, writer, root, name)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot %q: %w", name, err)
+		}
+		if written {
+			included = append(included, name)
 		}
 	}
-	return ctx.Err()
+	return included, ctx.Err()
 }
 
-func snapshotNames(ctx context.Context, root string, log io.Writer) ([]string, error) {
+// A session's scratch and artifact directories may be inside the worktree.
+func snapshotExclusions(root string, dirs []string) ([]string, error) {
+	var excludes []string
+	for _, dir := range dirs {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil {
+			return nil, err
+		}
+		if rel == "." {
+			return nil, fmt.Errorf("session directory must differ from repository root %q", root)
+		}
+		if filepath.IsLocal(rel) {
+			excludes = append(excludes, rel)
+		}
+	}
+	return excludes, nil
+}
+
+func excludedFromSession(name string, excludes []string) bool {
+	for _, dir := range excludes {
+		if name == dir || strings.HasPrefix(name, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string) ([]string, error) {
 	tracked, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("list tracked files: %w", err)
@@ -72,6 +152,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer) ([]string, e
 		return nil, fmt.Errorf("list untracked files: %w", err)
 	}
 	files := make(map[string]struct{})
+	for _, name := range previous {
+		files[name] = struct{}{}
+	}
 	for _, entry := range strings.Split(strings.TrimSuffix(tracked, "\x00"), "\x00") {
 		if entry == "" {
 			continue
@@ -80,7 +163,7 @@ func snapshotNames(ctx context.Context, root string, log io.Writer) ([]string, e
 		if !ok {
 			return nil, errors.New("invalid tracked file from Git")
 		}
-		if excludedSnapshotPath(name) {
+		if excludedSnapshotPath(name) || excludedFromSession(name, excludes) {
 			continue
 		}
 		if strings.HasPrefix(metadata, "160000 ") {
@@ -89,7 +172,7 @@ func snapshotNames(ctx context.Context, root string, log io.Writer) ([]string, e
 		files[name] = struct{}{}
 	}
 	for _, name := range strings.Split(strings.TrimSuffix(string(untracked), "\x00"), "\x00") {
-		if name != "" && !excludedSnapshotPath(name) {
+		if name != "" && !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			if strings.HasSuffix(name, "/") {
 				return nil, fmt.Errorf("snapshot does not support nested repository %q", name)
 			}
@@ -111,16 +194,16 @@ func archivedMode(mode fs.FileMode) int64 {
 	return int64(0o600 | (mode.Perm() & 0o111))
 }
 
-func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name string) error {
+func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name string) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil // A tracked parent directory was removed or replaced.
+		return false, nil // A tracked parent directory was removed or replaced.
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if parent != root {
 		defer parent.Close()
@@ -130,46 +213,61 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	source := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 	info, err := os.Lstat(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // A tracked file was removed from the worktree.
+		return false, nil // A tracked file was removed from the worktree.
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if info.IsDir() {
-		return nil // A tracked file was replaced with a directory.
+		return false, nil // A tracked file was replaced with a directory.
 	}
 	switch {
 	case info.Mode()&os.ModeSymlink != 0:
 		target, err := os.Readlink(source)
 		if err != nil {
-			return err
+			return false, err
+		}
+		if err := stillHostVersion(source, info); err != nil {
+			return false, err
 		}
 		if err := checkSnapshotLink(name, target); err != nil {
-			return err
+			return false, err
 		}
-		return writer.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Mode: 0o777, Linkname: target})
+		return true, writer.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeSymlink, Mode: 0o777, Linkname: target})
 	case !info.Mode().IsRegular():
-		return fmt.Errorf("unsupported file type %s", info.Mode().Type())
+		return false, fmt.Errorf("unsupported file type %s", info.Mode().Type())
 	}
 	file, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return errors.New("file changed while taking snapshot")
+	if !opened.Mode().IsRegular() || !sameHostVersion(info, opened) {
+		return false, errHostChanged
 	}
 	if err := writer.WriteHeader(&tar.Header{
 		Name: name, Typeflag: tar.TypeReg, Size: opened.Size(), Mode: archivedMode(opened.Mode()),
 	}); err != nil {
-		return err
+		return false, err
 	}
-	_, err = io.CopyN(writer, snapshotReader{ctx: ctx, reader: file}, opened.Size())
-	return err
+	if _, err := io.CopyN(writer, snapshotReader{ctx: ctx, reader: file}, opened.Size()); err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, errHostChanged // The file was truncated during the copy.
+		}
+		return false, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !sameHostVersion(opened, after) {
+		return false, errHostChanged
+	}
+	return true, stillHostVersion(source, opened)
 }
 
 func openSnapshotParent(root *os.File, name string) (*os.File, error) {
@@ -207,13 +305,13 @@ func RestoreSnapshot(ctx context.Context, archivePath, checkout string, log io.W
 	if err := extractSnapshot(ctx, archive, checkout); err != nil {
 		return "", fmt.Errorf("restore repository snapshot: %w", err)
 	}
-	if err := runGit(ctx, checkout, "", log, log, "init", "--quiet", "--template="); err != nil {
+	if err := runGit(ctx, checkout, nil, log, log, "init", "--quiet", "--template="); err != nil {
 		return "", fmt.Errorf("initialize snapshot checkout: %w", err)
 	}
-	if err := runGit(ctx, checkout, "", log, log, "add", "--force", "--all", "--", "."); err != nil {
+	if err := runGit(ctx, checkout, nil, log, log, "add", "--force", "--all", "--", "."); err != nil {
 		return "", fmt.Errorf("stage snapshot baseline: %w", err)
 	}
-	if err := runGit(ctx, checkout, "", log, log,
+	if err := runGit(ctx, checkout, nil, log, log,
 		"-c", "user.name=Avi", "-c", "user.email=avi@example.invalid", "-c", "commit.gpgSign=false",
 		"commit", "--quiet", "--allow-empty", "-m", "Avi workspace snapshot"); err != nil {
 		return "", fmt.Errorf("commit snapshot baseline: %w", err)
@@ -268,11 +366,14 @@ func extractSnapshot(ctx context.Context, archive io.Reader, checkout string) er
 }
 
 func extractSnapshotFile(reader io.Reader, destination string, mode fs.FileMode) error {
-	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fs.FileMode(archivedMode(mode)))
+	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(file, reader)
+	if _, err = io.Copy(file, reader); err == nil {
+		// The worker's umask strips group and other execute bits at creation.
+		err = file.Chmod(fs.FileMode(archivedMode(mode)))
+	}
 	return errors.Join(err, file.Close())
 }
 

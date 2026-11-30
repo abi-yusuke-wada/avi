@@ -126,3 +126,14 @@ func (v *recordingVM) Run(_ context.Context, command string) (vmproto.Result, er
 	v.command = command
 	return vmproto.Result{Output: "vm test output"}, nil
 }
+
+func TestReadLineLeavesLaterInputForClaude(t *testing.T) {
+	stdin := strings.NewReader("first message\nsecond pasted line\n")
+	line, err := readLine(stdin)
+	if err != nil || line != "first message\n" {
+		t.Fatalf("readLine = %q, %v", line, err)
+	}
+	if rest, _ := io.ReadAll(stdin); string(rest) != "second pasted line\n" {
+		t.Fatalf("readLine consumed later input; %q remains", rest)
+	}
+}

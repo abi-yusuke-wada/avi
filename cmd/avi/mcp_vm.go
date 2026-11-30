@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/signal"
@@ -17,6 +18,8 @@ import (
 
 type vmToolRunner interface {
 	Run(context.Context, string) (vmproto.Result, error)
+	Verify(context.Context, string) (vmproto.Result, error)
+	Resolve(ctx context.Context, path string, keepHost bool) (vmproto.Result, error)
 }
 
 func serveVMTools(ctx context.Context, socket string, runner vmToolRunner, log io.Writer) (func(), error) {
@@ -107,44 +110,85 @@ func vmToolRequest(ctx context.Context, request mcpRequest, runner vmToolRunner,
 	case "ping":
 		return struct{}{}, nil
 	case "tools/list":
-		return map[string]any{"tools": []map[string]any{{
-			"name":        "run",
-			"description": "Run a shell command in the Avi VM, starting from the repository root. Use it to read and edit files and run builds or tests. Add missing tools with Nix, for example nix shell nixpkgs#jq --command jq --version. Shell state is fresh for each call. File changes and the Nix store persist for the chat.",
-			"inputSchema": map[string]any{
-				"type": "object", "properties": map[string]any{"command": map[string]string{"type": "string"}},
-				"required": []string{"command"}, "additionalProperties": false,
+		commandSchema := map[string]any{
+			"type": "object", "properties": map[string]any{"command": map[string]string{"type": "string"}},
+			"required": []string{"command"}, "additionalProperties": false,
+		}
+		return map[string]any{"tools": []map[string]any{
+			{
+				"name": "run", "inputSchema": commandSchema,
+				"description": "Run a shell command at the repository root in the persistent Avi VM. Each call gets a fresh shell. Completed file changes are reflected in the working tree after each command; conflicts are reported.",
 			},
-		}}}, nil
+			{
+				"name": "verify", "inputSchema": commandSchema,
+				"description": "Run tests in a temporary VM checkout of the current host working tree, including the user's edits. An empty command checks for file conflicts only.",
+			},
+			{
+				"name": "resolve", "description": "Resolve one reported conflict using the host or VM version explicitly chosen by the user. Keeping the host version leaves the active VM unchanged.",
+				"inputSchema": map[string]any{
+					"type": "object", "properties": map[string]any{
+						"path":   map[string]string{"type": "string", "description": "Conflicting path relative to the repository root"},
+						"choice": map[string]any{"type": "string", "enum": []string{"host", "vm"}},
+					},
+					"required": []string{"path", "choice"}, "additionalProperties": false,
+				},
+			},
+		}}, nil
 	case "tools/call":
-		var params struct {
-			Name      string `json:"name"`
-			Arguments struct {
-				Command string `json:"command"`
-			} `json:"arguments"`
-		}
-		if err := json.Unmarshal(request.Params, &params); err != nil || params.Name != "run" || params.Arguments.Command == "" {
-			return nil, &mcpError{-32602, "expected the run tool and a nonempty command"}
-		}
-		return runVMTool(ctx, runner, params.Arguments.Command, log), nil
+		return callVMTool(ctx, runner, request.Params, log)
 	default:
 		return nil, &mcpError{-32601, "method not found"}
 	}
 }
 
-func runVMTool(ctx context.Context, runner vmToolRunner, command string, log io.Writer) any {
+func callVMTool(ctx context.Context, runner vmToolRunner, raw json.RawMessage, log io.Writer) (any, *mcpError) {
+	var params struct {
+		Name      string `json:"name"`
+		Arguments struct {
+			Command *string `json:"command"`
+			Path    string  `json:"path"`
+			Choice  string  `json:"choice"`
+		} `json:"arguments"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, &mcpError{-32602, "invalid tool arguments"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	fmt.Fprintf(log, "$ %s\n", command)
-	result, err := runner.Run(ctx, command)
+	var result vmproto.Result
+	var err error
+	args := params.Arguments
+	switch params.Name {
+	case "run":
+		if args.Command == nil || *args.Command == "" {
+			return nil, &mcpError{-32602, "run requires a nonempty command"}
+		}
+		fmt.Fprintf(log, "$ %s\n", *args.Command)
+		result, err = runner.Run(ctx, *args.Command)
+	case "verify":
+		if args.Command == nil {
+			return nil, &mcpError{-32602, "verify requires a command string"}
+		}
+		fmt.Fprintf(log, "Verify working tree: %s\n", *args.Command)
+		result, err = runner.Verify(ctx, *args.Command)
+	case "resolve":
+		if !fs.ValidPath(args.Path) || args.Path == "." || (args.Choice != "host" && args.Choice != "vm") {
+			return nil, &mcpError{-32602, "resolve requires a repository-relative path and a choice of host or vm"}
+		}
+		fmt.Fprintf(log, "Resolve %q: keep %s\n", args.Path, args.Choice)
+		result, err = runner.Resolve(ctx, args.Path, args.Choice == "host")
+	default:
+		return nil, &mcpError{-32602, "unknown VM tool"}
+	}
 	text := fmt.Sprintf("Exit code: %d\n%s", result.ExitCode, result.Output)
 	if err != nil {
-		text = fmt.Sprintf("VM command failed: %v\n%s", err, result.Output)
+		text = fmt.Sprintf("Avi %s failed: %v\n%s", params.Name, err, result.Output)
 	}
 	fmt.Fprintln(log, text)
 	return map[string]any{
 		"content": []map[string]string{{"type": "text", "text": text}},
 		"isError": err != nil || result.ExitCode != 0,
-	}
+	}, nil
 }
 
 func vmHelper(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

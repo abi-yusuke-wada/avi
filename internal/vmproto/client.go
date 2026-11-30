@@ -50,36 +50,65 @@ func (c *Client) Ready(ctx context.Context) error {
 }
 
 func (c *Client) Load(ctx context.Context, archivePath, flake string) error {
-	file, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("open repository snapshot: %w", err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxArchive {
-		return fmt.Errorf("repository snapshot must be a regular file between 1 and %d bytes", maxArchive)
-	}
 	if len(flake) > 4096 {
 		return errors.New("development shell reference exceeds 4096 bytes")
 	}
-	_, err = c.exchange(ctx, frame{Operation: "load", Size: info.Size(), Flake: flake}, file, io.Discard, 0)
+	file, size, err := openArchive(archivePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = c.exchange(ctx, frame{Operation: "load", Size: size, Flake: flake}, file, io.Discard, 0)
 	return err
 }
 
+func openArchive(path string) (*os.File, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open repository snapshot: %w", err)
+	}
+	info, err := file.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxArchive) {
+		err = fmt.Errorf("repository snapshot must be a regular file between 1 and %d bytes", maxArchive)
+	}
+	if err != nil {
+		file.Close()
+		return nil, 0, err
+	}
+	return file, info.Size(), nil
+}
+
 func (c *Client) Run(ctx context.Context, command string) (Result, error) {
-	if len(command) == 0 || len(command) > maxCommand {
+	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
+}
+
+// Verify runs a command against a disposable checkout of the supplied worktree.
+func (c *Client) Verify(ctx context.Context, hostArchive, command string) (Result, error) {
+	file, size, err := openArchive(hostArchive)
+	if err != nil {
+		return Result{ExitCode: -1}, err
+	}
+	defer file.Close()
+	return c.command(ctx, frame{Operation: "verify", Size: size, Command: command}, file)
+}
+
+func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Result, error) {
+	if len(request.Command) == 0 || len(request.Command) > maxCommand {
 		return Result{ExitCode: -1}, fmt.Errorf("command must contain between 1 and %d bytes", maxCommand)
 	}
 	var output bytes.Buffer
-	f, err := c.exchange(ctx, frame{Operation: "run", Command: command}, nil, &output, maxOutput)
+	f, err := c.exchange(ctx, request, body, &output, maxOutput)
 	code := f.ExitCode
 	if err != nil && f.Operation == "" {
 		code = -1
 	}
 	return Result{Output: output.String(), ExitCode: code}, errors.Join(ctx.Err(), err)
+}
+
+// Snapshot writes the same tracked and unignored working files that Load accepts.
+func (c *Client) Snapshot(ctx context.Context, w io.Writer) error {
+	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive)
+	return err
 }
 
 func (c *Client) Patch(ctx context.Context, w io.Writer) error {
@@ -120,7 +149,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			response = f
 			return nil
 		}
-		if request.Operation == "run" {
+		if request.Operation == "run" || request.Operation == "verify" {
 			if err := c.withDeadline(ctx, send); err != nil {
 				return err
 			}

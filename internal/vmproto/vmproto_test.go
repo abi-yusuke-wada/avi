@@ -126,34 +126,48 @@ func TestGuestSession(t *testing.T) {
 		t.Fatalf("result = %#v, error = %v", result, err)
 	}
 
-	runCtx, stopRun := context.WithCancel(ctx)
-	defer stopRun()
-	runDone := make(chan error, 1)
-	go func() {
-		_, err := client.Run(runCtx, "echo partial >> code.txt && touch command-started && exec sleep 60")
-		runDone <- err
-	}()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		matches, err := filepath.Glob(filepath.Join(guestRoot, "avi-worker-*", "checkout", "command-started"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(matches) != 0 {
-			break
-		}
-		select {
-		case err := <-runDone:
-			t.Fatalf("command exited before cancellation: %v", err)
-		case <-ctx.Done():
-			t.Fatalf("waiting for command to start: %v", ctx.Err())
-		case <-ticker.C:
-		}
-	}
-	stopRun()
-	if err := <-runDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("guest command cancellation: %v", err)
+	for _, tc := range []struct {
+		name, marker string
+		start        func(context.Context) (Result, error)
+	}{
+		{"run", "checkout/command-started", func(ctx context.Context) (Result, error) {
+			return client.Run(ctx, "echo partial >> code.txt && touch command-started && exec sleep 60")
+		}},
+		{"verify", "verify-*/checkout/verify-started", func(ctx context.Context) (Result, error) {
+			return client.Verify(ctx, snapshot, "touch verify-started && exec sleep 60")
+		}},
+	} {
+		t.Run("cancel "+tc.name, func(t *testing.T) {
+			runCtx, stopRun := context.WithCancel(ctx)
+			defer stopRun()
+			runDone := make(chan error, 1)
+			go func() {
+				_, err := tc.start(runCtx)
+				runDone <- err
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				matches, err := filepath.Glob(filepath.Join(guestRoot, "avi-worker-*", tc.marker))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(matches) != 0 {
+					break
+				}
+				select {
+				case err := <-runDone:
+					t.Fatalf("command exited before cancellation: %v", err)
+				case <-ctx.Done():
+					t.Fatalf("waiting for command to start: %v", ctx.Err())
+				case <-ticker.C:
+				}
+			}
+			stopRun()
+			if err := <-runDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("guest command cancellation: %v", err)
+			}
+		})
 	}
 
 	var patch bytes.Buffer
@@ -163,6 +177,80 @@ func TestGuestSession(t *testing.T) {
 	if !strings.Contains(patch.String(), " host edit\n+guest\n+partial\n") || strings.Contains(patch.String(), "+host edit") {
 		t.Fatalf("patch should be based on the loaded snapshot, got:\n%s", patch.String())
 	}
+
+	t.Run("worktree snapshot and verification", func(t *testing.T) {
+		// The baseline file remains present even if the first command untracks it.
+		result, err := client.Run(ctx, "git rm --cached code.txt && printf 'ignored.tmp\\ncode.txt\\n' > .gitignore && touch ignored.tmp && echo added > new.txt")
+		if err != nil || result.ExitCode != 0 {
+			t.Fatalf("add working files: %#v, %v", result, err)
+		}
+		files := guestSnapshotFiles(t, ctx, client)
+		if files["code.txt"] != "host edit\nguest\npartial\n" || files["new.txt"] != "added\n" {
+			t.Fatalf("snapshot missed working changes: %v", files)
+		}
+		if _, ok := files["ignored.tmp"]; ok {
+			t.Fatal("snapshot included an ignored artifact")
+		}
+
+		// Ignore rules cannot turn a published file into a deletion. After an
+		// actual deletion the file is untracked again and normal ignores apply.
+		for _, step := range []struct {
+			command string
+			present bool
+		}{
+			{"echo new.txt >> .gitignore", true},
+			{"rm new.txt", false},
+			{"echo generated > new.txt", false},
+		} {
+			result, err := client.Run(ctx, step.command)
+			if err != nil || result.ExitCode != 0 {
+				t.Fatalf("run %q: %#v, %v", step.command, result, err)
+			}
+			_, present := guestSnapshotFiles(t, ctx, client)["new.txt"]
+			if present != step.present {
+				t.Fatalf("new.txt present after %q = %t; want %t", step.command, present, step.present)
+			}
+		}
+
+		check := "cat code.txt && touch verification-only && exit 9"
+		result, err = client.Verify(ctx, snapshot, check)
+		if err != nil || result.ExitCode != 9 || result.Output != "host edit\n" {
+			t.Fatalf("verify did not return results from the supplied checkout: %#v, %v", result, err)
+		}
+		result, err = client.Run(ctx, "test ! -e verification-only && cat code.txt")
+		if err != nil || result.ExitCode != 0 || result.Output != files["code.txt"] {
+			t.Fatalf("verification changed session worktree: %#v, %v", result, err)
+		}
+		matches, err := filepath.Glob(filepath.Join(guestRoot, "avi-worker-*", "verify-*"))
+		if err != nil || len(matches) != 0 {
+			t.Fatalf("verification checkout left behind: %v, %v", matches, err)
+		}
+	})
+}
+
+func guestSnapshotFiles(t *testing.T, ctx context.Context, client *Client) map[string]string {
+	t.Helper()
+	var exported bytes.Buffer
+	if err := client.Snapshot(ctx, &exported); err != nil {
+		t.Fatal(err)
+	}
+	reader := tar.NewReader(&exported)
+	files := map[string]string{}
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[header.Name] = string(content)
+	}
+	return files
 }
 
 func TestWorkerRejectsRegularFile(t *testing.T) {
