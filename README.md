@@ -85,6 +85,15 @@ Avi のディレクトリで新しいセッションを起動すると、Claude 
 
 ローカル開発では `git add`、`git commit`、ブランチ作成をサンドボックス内で実行できます。
 
-push 済みのブランチから GitHub 連携で PR を作成する場合は、WSL の開発シェルで `make codex-dev` を実行して Codex CLI を起動します。この起動では `avi-dev` のファイル・ネットワーク制限を適用したまま、MCP ツールの承認を求められます。GitHub 連携に接続した状態で PR 作成を依頼し、確認が表示されたら今回のみの承認を選びます。
+`make codex-dev` を初めて使う前に、WSL の開発シェルで Avi のリポジトリルートに移動し、`pwd -P` で絶対パスを確認します。Codex のユーザー設定 `~/.codex/config.toml` で、そのパスを信頼済みに設定します。次の例の `/root/develop/avi` は、`pwd -P` で確認したパスに置き換えてください。
+
+```toml
+[projects."/root/develop/avi"]
+trust_level = "trusted"
+```
+
+このチェックアウトが未信頼の場合、Codex はリポジトリの `.codex/config.toml` を読み込まないため、`.env` や `secrets/` の読み取り制限を含む `avi-dev` のファイル・ネットワーク制限は適用されません。
+
+push 済みのブランチから GitHub 連携で PR を作成する場合は、信頼済みにしたリポジトリルートで `make codex-dev` を実行します。GitHub 連携に接続した状態で PR 作成を依頼し、MCP ツールの確認が表示されたら今回のみの承認を選びます。
 
 開発シェルには Claude Code のサンドボックスに必要な Bubblewrap と socat も含まれます。Nix が取り込むソースは `nix/` ディレクトリです。`.envrc` を変更したチェックアウトでは `direnv allow` で読み込みを再許可します。
