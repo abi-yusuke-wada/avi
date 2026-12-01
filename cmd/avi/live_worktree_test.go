@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,19 @@ type worktreeTestGuest struct {
 	verify  func(string, string) (vmproto.Result, error)
 }
 
+func fixtureGit(t *testing.T, dir string, args ...string) []byte {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
 type deadlineTestGuest struct {
 	worktreeTestGuest
 	cancel context.CancelFunc
@@ -33,7 +47,9 @@ func (g deadlineTestGuest) Run(ctx context.Context, _ string) (vmproto.Result, e
 	return vmproto.Result{ExitCode: -1}, ctx.Err()
 }
 
-func (g deadlineTestGuest) Snapshot(ctx context.Context, _ io.Writer) error { return g.check(ctx) }
+func (g deadlineTestGuest) Snapshot(ctx context.Context, w io.WriteCloser) error {
+	return errors.Join(g.check(ctx), w.Close())
+}
 
 func TestLiveWorktreePublishesAfterCommandBudgetEnds(t *testing.T) {
 	commandCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -57,9 +73,7 @@ func TestLiveWorktreePublishesAfterCommandBudgetEnds(t *testing.T) {
 func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 	ctx := context.Background()
 	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
-	if data, err := exec.Command("git", "-C", host, "init", "--quiet", "--template=").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v\n%s", err, data)
-	}
+	fixtureGit(t, host, "init", "--quiet", "--template=")
 	const name = "config.nix"
 	write := func(dir, text string) {
 		t.Helper()
@@ -178,7 +192,8 @@ func (g *worktreeTestGuest) Run(context.Context, string) (vmproto.Result, error)
 	return vmproto.Result{ExitCode: 1, Output: "test failed after editing"}, nil
 }
 
-func (g worktreeTestGuest) Snapshot(_ context.Context, w io.Writer) error {
+func (g worktreeTestGuest) Snapshot(_ context.Context, w io.WriteCloser) (err error) {
+	defer func() { err = errors.Join(err, w.Close()) }()
 	f, err := os.Open(g.archive)
 	if err != nil {
 		return err
@@ -209,9 +224,9 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if data, err := exec.Command("git", "-C", root, "init", "--quiet", "--template=").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %s, %v", data, err)
-	}
+	t.Setenv("GIT_DIR", filepath.Join(tmp, "caller.git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(tmp, "caller.index"))
+	fixtureGit(t, root, "init", "--quiet", "--template=")
 	write(root, "production", "initial name")
 	write(out, "commands.log", "session output")
 	base := filepath.Join(scratch, "baseline.tar")
@@ -312,8 +327,8 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	if !errors.Is(err, vmproto.ErrConnectionBroken) || globErr != nil || len(copies) != 1 || !strings.Contains(err.Error(), copies[0]) {
 		t.Fatalf("missing recovery snapshot after disconnect: %v, %v, %v", copies, err, globErr)
 	}
-	want, wantErr := fileDigest(guest.archive)
-	got, gotErr := fileDigest(copies[0])
+	want, wantErr := fileDigest(ctx, guest.archive)
+	got, gotErr := fileDigest(ctx, copies[0])
 	if wantErr != nil || gotErr != nil || want != got {
 		t.Fatalf("recovery snapshot differs from the live VM: %v, %v", wantErr, gotErr)
 	}
@@ -352,7 +367,19 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	if _, err := w.Verify(ctx, "make test"); err == nil || !strings.Contains(err.Error(), "changed during verification") {
 		t.Fatalf("missed change to published ignored file: %v", err)
 	}
-	if data, err := exec.Command("git", "-C", root, "ls-files").CombinedOutput(); err != nil || len(data) != 0 {
-		t.Fatalf("verification changed the host index: %q, %v", data, err)
+	if data := fixtureGit(t, root, "ls-files"); len(data) != 0 {
+		t.Fatalf("verification changed the host index: %q", data)
+	}
+}
+
+func TestFileDigestHonorsCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive")
+	if err := os.WriteFile(path, []byte("archive contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fileDigest(ctx, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("digest returned %v after cancellation", err)
 	}
 }

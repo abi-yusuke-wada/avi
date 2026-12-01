@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	protocolVersion = 2
+	protocolVersion = 3
 	maxHeader       = 256 << 10
 	maxCommand      = 32 << 10
 	maxOutput       = 256 << 10
@@ -27,6 +27,7 @@ type frame struct {
 	Flake         string `json:"flake,omitempty"`
 	ExitCode      int    `json:"exit_code,omitempty"`
 	Error         string `json:"error,omitempty"`
+	Accepted      bool   `json:"accepted,omitempty"`
 }
 
 func readFrame(r io.Reader) (frame, error) {

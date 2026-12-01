@@ -3,6 +3,7 @@ package gitjob
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -88,7 +89,7 @@ func sameMovedFile(checked, current fs.FileInfo) bool {
 // Open the recovery slot on the same filesystem through the pinned parent.
 // Never remove a nonempty recovery directory; its contents may belong to an
 // editor that saved between our validation and publication.
-func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, log io.Writer) error {
+func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, stagedDigest [sha256.Size]byte, log io.Writer) error {
 	dir, err := os.MkdirTemp(path.Dir(dest), ".avi-held-")
 	if err != nil {
 		return err
@@ -165,11 +166,12 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 			if undo := exchangePaths(saved, dest); undo != nil {
 				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
 			}
-			displaced, statErr := os.Lstat(saved)
-			if statErr != nil || !sameMovedFile(stagedInfo, displaced) || !canDiscardRollback(saved, displaced) {
-				return fmt.Errorf("additional editor version retained at %q after %v", recovery, err)
+			if cleanupErr := discardRollback(ctx, saved, stagedInfo, stagedDigest); cleanupErr != nil {
+				return fmt.Errorf("additional editor version retained at %q after %v: %v", recovery, err, cleanupErr)
 			}
-		} else if undo := os.Link(saved, dest); undo != nil {
+			return err
+		}
+		if undo := os.Link(saved, dest); undo != nil {
 			if !matches || checked.keepBackup || !errors.Is(undo, fs.ErrExist) {
 				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
 			}
@@ -185,16 +187,41 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 
 // A user might have opened the briefly visible VM file for an in-place save
 // before rollback. Retain its inode if that cannot be ruled out.
-func canDiscardRollback(saved string, info fs.FileInfo) bool {
-	if !info.Mode().IsRegular() {
-		return true
+func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, digest [sha256.Size]byte) error {
+	if staged.Mode().IsRegular() {
+		f, err := os.OpenFile(saved, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := readLease(f); err != nil {
+			return err
+		}
+		// A writer may have saved and closed just before we took the lease.
+		// Compare the leased inode itself, and keep the lease through unlink.
+		current, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !sameMovedFile(staged, current) {
+			return errHostChanged
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, snapshotReader{ctx, f}); err != nil {
+			return err
+		}
+		if [sha256.Size]byte(h.Sum(nil)) != digest {
+			return errHostChanged
+		}
 	}
-	f, err := os.OpenFile(saved, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	current, err := os.Lstat(saved)
 	if err != nil {
-		return false
+		return err
 	}
-	defer f.Close()
-	return readLease(f) == nil
+	if !sameMovedFile(staged, current) {
+		return errHostChanged
+	}
+	return os.Remove(saved)
 }
 
 // Go's frozen syscall package lacks Renameat2 on amd64. Both paths here

@@ -22,7 +22,7 @@ type guest struct {
 	root      string
 	checkout  string
 	baseline  string
-	flake     string
+	flake     string // Explicit selection from the host. Empty detects a root flake per checkout.
 	log       io.Writer
 	published []string
 }
@@ -173,6 +173,7 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	response := frame{Operation: request.Operation}
 	var err error
 	var body io.Reader
+	var manifest []string
 	switch request.Operation {
 	case "load":
 		err = g.load(ctx, archive, request.Flake)
@@ -188,7 +189,7 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	case "patch", "snapshot":
 		var file *os.File
 		if request.Operation == "snapshot" {
-			file, response.Size, err = g.snapshot(ctx)
+			file, response.Size, manifest, err = g.snapshot(ctx)
 		} else {
 			file, response.Size, err = g.patch(ctx)
 		}
@@ -206,6 +207,20 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	if err := writeFrame(port, response, body); err != nil {
 		return fmt.Errorf("send guest %s response: %w", request.Operation, err)
 	}
+	if request.Operation == "snapshot" && err == nil {
+		// Requests are serialized, so this receipt belongs to exactly the
+		// snapshot just sent. A failed/partial receipt never advances it.
+		receipt, err := readFrame(port)
+		if err != nil {
+			return fmt.Errorf("read snapshot receipt: %w", err)
+		}
+		if receipt.Operation != "snapshot-receipt" || receipt.Size != 0 {
+			return fmt.Errorf("invalid snapshot receipt (operation %q, size %d)", receipt.Operation, receipt.Size)
+		}
+		if receipt.Accepted {
+			g.published = manifest
+		}
+	}
 	return nil
 }
 
@@ -214,16 +229,8 @@ func (g *guest) load(ctx context.Context, archive, flake string) error {
 		return errors.New("a repository snapshot is already open")
 	}
 	baseline, err := gitjob.RestoreSnapshot(ctx, archive, g.checkout, g.log)
-	if err == nil && flake == "" {
-		flakeInfo, statErr := os.Lstat(filepath.Join(g.checkout, "flake.nix"))
-		if statErr == nil && flakeInfo.Mode().IsRegular() {
-			flake = "."
-		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			err = statErr
-		}
-	}
-	if err == nil && flake != "" {
-		_, err = flakeReference(g.checkout, flake)
+	if err == nil {
+		_, err = checkoutFlake(g.checkout, flake)
 	}
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(g.checkout))
@@ -259,11 +266,11 @@ func (g *guest) run(ctx context.Context, checkout, command string) ([]byte, int,
 
 	args := []string{"--noprofile", "--norc", "-c", command}
 	cmd := exec.Command("bash", args...)
-	if g.flake != "" {
-		ref, err := flakeReference(checkout, g.flake)
-		if err != nil {
-			return nil, -1, err
-		}
+	ref, err := checkoutFlake(checkout, g.flake)
+	if err != nil {
+		return nil, -1, err
+	}
+	if ref != "" {
 		nixArgs := []string{"--extra-experimental-features", "nix-command flakes", "develop", "--no-write-lock-file", ref, "--command", "bash"}
 		cmd = exec.Command("nix", append(nixArgs, args...)...)
 	}
@@ -300,22 +307,21 @@ func (g *guest) run(ctx context.Context, checkout, command string) ([]byte, int,
 	return output.bytes(), code, errors.Join(runErr, closeErr, drainErr)
 }
 
-func (g *guest) snapshot(ctx context.Context) (*os.File, int64, error) {
+func (g *guest) snapshot(ctx context.Context) (*os.File, int64, []string, error) {
 	if g.baseline == "" {
-		return nil, 0, errors.New("load a repository snapshot before requesting working files")
+		return nil, 0, nil, errors.New("load a repository snapshot before requesting working files")
 	}
 	path := filepath.Join(g.root, "worktree.tar")
 	published, err := gitjob.SnapshotKeeping(ctx, g.checkout, path, g.baseline, g.log, g.published)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	file, size, err := openArchive(path)
 	if err != nil {
 		os.Remove(path)
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	g.published = published
-	return file, size, nil
+	return file, size, published, nil
 }
 
 func (g *guest) patch(ctx context.Context) (_ *os.File, size int64, err error) {
@@ -342,7 +348,20 @@ func (g *guest) patch(ctx context.Context) (_ *os.File, size int64, err error) {
 	return file, writer.size, nil
 }
 
-func flakeReference(checkout, ref string) (string, error) {
+func checkoutFlake(checkout, ref string) (string, error) {
+	if ref == "" {
+		info, err := os.Lstat(filepath.Join(checkout, "flake.nix"))
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", nil
+		}
+		ref = "."
+	}
 	path, output, _ := strings.Cut(strings.TrimPrefix(ref, "path:"), "#")
 	if path == "" {
 		path = "."

@@ -62,6 +62,55 @@ func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 	}
 }
 
+func TestSnapshotWorktreeOmitsNewNestedCheckout(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "nested/old", "shared initially")
+	writeMirrorFile(t, f.repo, "plain", "shared")
+	f.start()
+	nested := filepath.Join(f.repo, "nested")
+	if _, err := gitOutput(f.ctx, nested, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "nested/old", "nested checkout data")
+	writeMirrorFile(t, f.repo, ".gitignore", "nested/\nplain\n")
+	archive := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries["plain"].version.kind != tar.TypeReg || entries[".gitignore"].version.kind != tar.TypeReg {
+		t.Fatalf("verification snapshot contains unexpected files: %v", entries)
+	}
+}
+
+func TestSnapshotWorktreeOmitsPreviouslySharedGitlinkChildren(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/previous", "shared")
+	f.start()
+	// Gitlinks define a checkout boundary even before the submodule is initialized.
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	archive := filepath.Join(f.scratch, "verification.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := tar.NewReader(r).Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("snapshot included a retained submodule file: %v", err)
+	}
+}
+
 func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

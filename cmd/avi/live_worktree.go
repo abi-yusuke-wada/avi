@@ -17,7 +17,7 @@ import (
 
 type liveGuest interface {
 	Run(context.Context, string) (vmproto.Result, error)
-	Snapshot(context.Context, io.Writer) error
+	Snapshot(context.Context, io.WriteCloser) error
 	Verify(context.Context, string, string) (vmproto.Result, error)
 }
 
@@ -88,18 +88,18 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	if err := w.mirror.SnapshotWorktree(ctx, current); err != nil {
 		return result, fmt.Errorf("recheck worktree after verification: %w", err)
 	}
-	before, err := fileDigest(archive)
+	before, err := fileDigest(ctx, archive)
 	if err != nil {
 		return result, err
 	}
-	after, err := fileDigest(current)
+	after, err := fileDigest(ctx, current)
 	if err == nil && before != after {
 		err = errors.New("the worktree changed during verification; the test result applies to an earlier version")
 	}
-	return result, err
+	return result, errors.Join(err, ctx.Err())
 }
 
-func fileDigest(path string) ([sha256.Size]byte, error) {
+func fileDigest(ctx context.Context, path string) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
 	f, err := os.Open(path)
 	if err != nil {
@@ -107,9 +107,19 @@ func fileDigest(path string) ([sha256.Size]byte, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	_, err = io.Copy(h, f)
-	copy(digest[:], h.Sum(nil))
-	return digest, err
+	buf := make([]byte, 64*1024)
+	for ctx.Err() == nil {
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if errors.Is(err, io.EOF) {
+			copy(digest[:], h.Sum(nil))
+			break
+		}
+		if err != nil {
+			return digest, err
+		}
+	}
+	return digest, ctx.Err()
 }
 
 func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, reviewID string) (vmproto.Result, error) {
@@ -182,7 +192,7 @@ func (w *liveWorktree) conflictReview(ctx context.Context, archive string, paths
 	}
 	// Keep each version at its own path so an earlier message continues
 	// to identify exactly the comparison it showed to the user.
-	digest, err := fileDigest(file.Name())
+	digest, err := fileDigest(ctx, file.Name())
 	if err != nil {
 		return "", fmt.Errorf("read conflict review: %w", err)
 	}
@@ -204,7 +214,7 @@ func (w *liveWorktree) guestSnapshot(ctx context.Context, dir string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if err := errors.Join(w.guest.Snapshot(ctx, file), file.Close()); err != nil {
+	if err := w.guest.Snapshot(ctx, file); err != nil {
 		os.Remove(file.Name())
 		return "", fmt.Errorf("snapshot VM worktree: %w", err)
 	}

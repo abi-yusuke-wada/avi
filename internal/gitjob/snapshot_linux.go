@@ -32,7 +32,7 @@ func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error
 	for name := range m.published {
 		paths = append(paths, name)
 	}
-	_, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes)
+	_, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes, true)
 	return err
 }
 
@@ -65,21 +65,21 @@ func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes)
+	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes, false)
 }
 
-func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string) ([]string, error) {
+func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string, omitNested bool) ([]string, error) {
 	for attempt := 1; ; attempt++ {
-		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes)
-		if err == nil || !errors.Is(err, errHostChanged) || attempt == snapshotAttempts || ctx.Err() != nil {
+		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes, omitNested)
+		if err == nil || !errors.Is(err, errHostChanged) || errors.Is(err, errNestedCheckout) || attempt == snapshotAttempts || ctx.Err() != nil {
 			return included, err
 		}
 		time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
 	}
 }
 
-func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string) (included []string, err error) {
-	names, err := snapshotNames(ctx, top, log, excludes, previous)
+func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string, omitNested bool) (included []string, err error) {
+	names, err := snapshotNames(ctx, top, log, excludes, previous, omitNested)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +103,9 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	included = names[:0]
 	for _, name := range names {
 		written, err := archiveFile(ctx, writer, root, name)
+		if omitNested && errors.Is(err, errNestedCheckout) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("snapshot %q: %w", name, err)
 		}
@@ -148,7 +151,7 @@ func excludedFromSession(name string, excludes []string) bool {
 	return false
 }
 
-func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string) ([]string, error) {
+func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string, omitNested bool) ([]string, error) {
 	tracked, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("list tracked files: %w", err)
@@ -167,6 +170,7 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 		return nil, fmt.Errorf("list untracked files: %w", err)
 	}
 	files := make(map[string]struct{})
+	var gitlinks []string
 	for _, name := range previous {
 		if !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			files[name] = struct{}{}
@@ -184,6 +188,10 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 			continue
 		}
 		if strings.HasPrefix(metadata, "160000 ") {
+			if omitNested {
+				gitlinks = append(gitlinks, name)
+				continue
+			}
 			return nil, fmt.Errorf("snapshot does not support submodule %q", name)
 		}
 		files[name] = struct{}{}
@@ -191,6 +199,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	for _, name := range strings.Split(strings.TrimSuffix(string(untracked), "\x00"), "\x00") {
 		if name != "" && !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			if strings.HasSuffix(name, "/") {
+				if omitNested {
+					continue
+				}
 				return nil, fmt.Errorf("snapshot does not support nested repository %q", name)
 			}
 			files[name] = struct{}{}
@@ -198,6 +209,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	}
 	names := make([]string, 0, len(files))
 	for name := range files {
+		if excludedFromSession(name, gitlinks) {
+			continue // Also covers a previous path in a deinitialized submodule.
+		}
 		if err := checkSnapshotPath(name); err != nil {
 			return nil, err
 		}
@@ -235,7 +249,29 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	if err != nil {
 		return false, err
 	}
-	return archiveSnapshotEntry(ctx, writer, source, name, info)
+	written, err := archiveSnapshotEntry(ctx, writer, source, name, info)
+	if err != nil || !written || parent == root {
+		return written, err
+	}
+	// A nested checkout can appear, or the directory be replaced, while the
+	// file is being copied. Discard this archive and take a fresh snapshot.
+	current, err := openSnapshotParent(root, name)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, errNestedCheckout) {
+		return false, errHostChanged
+	}
+	if err != nil {
+		return false, err
+	}
+	defer current.Close()
+	pinned, err := parent.Stat()
+	if err != nil {
+		return false, err
+	}
+	visible, err := current.Stat()
+	if err == nil && !os.SameFile(pinned, visible) {
+		err = errHostChanged
+	}
+	return err == nil, err
 }
 
 // info is the version selected for this archive. If the entry is replaced
@@ -314,8 +350,25 @@ func openSnapshotParent(root *os.File, name string) (*os.File, error) {
 			return nil, err
 		}
 		parent = os.NewFile(uintptr(fd), part)
+		if err := checkCheckoutBoundary(parent); err != nil {
+			parent.Close()
+			return nil, err
+		}
 	}
 	return parent, nil
+}
+
+var errNestedCheckout = fmt.Errorf("nested Git checkout: %w", errHostChanged)
+
+func checkCheckoutBoundary(dir *os.File) error {
+	_, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/.git", dir.Fd()))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		return errNestedCheckout
+	}
+	return err
 }
 
 // RestoreSnapshot restores a snapshot into a new directory and commits the

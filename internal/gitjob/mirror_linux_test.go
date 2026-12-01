@@ -2,6 +2,7 @@ package gitjob
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -356,7 +357,7 @@ func TestPublishPreservesSaveAfterFinalCheck(t *testing.T) {
 			if err := os.Rename(filepath.Join(dir, "editor"), dest); err != nil {
 				t.Fatal(err)
 			}
-			if err := publishExisting(context.Background(), dest, dir, checked, staged, io.Discard); !errors.Is(err, errHostChanged) {
+			if err := publishExisting(context.Background(), dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard); !errors.Is(err, errHostChanged) {
 				t.Fatalf("expected conflict, got %v", err)
 			}
 			checkMirrorFile(t, dir, "work", "after check")
@@ -384,7 +385,7 @@ func TestPublishRetainsBothConcurrentSaves(t *testing.T) {
 				staged = filepath.Join(f.scratch, "staged")
 				writeMirrorFile(t, f.scratch, "staged", "VM")
 			}
-			err := publishExisting(ctx, dest, dir, checked, staged, io.Discard)
+			err := publishExisting(ctx, dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard)
 			held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
 			if err == nil || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
 				t.Fatalf("expected retained save and its recovery path: %v, files %v, glob error %v", err, held, globErr)
@@ -417,7 +418,7 @@ func TestPublishKeepsConcurrentRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), io.Discard); err != nil {
+	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {

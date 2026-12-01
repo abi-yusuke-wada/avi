@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -62,12 +63,12 @@ func (c *Client) Load(ctx context.Context, archivePath, flake string) error {
 		return err
 	}
 	defer file.Close()
-	_, err = c.exchange(ctx, frame{Operation: "load", Size: size, Flake: flake}, file, io.Discard, 0)
+	_, err = c.exchange(ctx, frame{Operation: "load", Size: size, Flake: flake}, file, io.Discard, 0, nil)
 	return err
 }
 
 func openArchive(path string) (*os.File, int64, error) {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open repository snapshot: %w", err)
 	}
@@ -101,7 +102,7 @@ func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Re
 		return Result{ExitCode: -1}, fmt.Errorf("command must contain between 1 and %d bytes", maxCommand)
 	}
 	var output bytes.Buffer
-	f, err := c.exchange(ctx, request, body, &output, maxOutput)
+	f, err := c.exchange(ctx, request, body, &output, maxOutput, nil)
 	code := f.ExitCode
 	if err != nil && f.Operation == "" {
 		code = -1
@@ -109,18 +110,24 @@ func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Re
 	return Result{Output: output.String(), ExitCode: code}, errors.Join(ctx.Err(), err)
 }
 
-// Snapshot writes the same tracked and unignored working files that Load accepts.
-func (c *Client) Snapshot(ctx context.Context, w io.Writer) error {
-	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive)
+// Snapshot closes the destination on every path. A successful close is part
+// of the receipt that commits the exported paths to the guest's manifest.
+func (c *Client) Snapshot(ctx context.Context, w io.WriteCloser) error {
+	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive, w.Close)
 	return err
 }
 
 func (c *Client) Patch(ctx context.Context, w io.Writer) error {
-	_, err := c.exchange(ctx, frame{Operation: "patch"}, nil, w, maxPatch)
+	_, err := c.exchange(ctx, frame{Operation: "patch"}, nil, w, maxPatch, nil)
 	return err
 }
 
-func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w io.Writer, limit int64) (response frame, err error) {
+func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w io.Writer, limit int64, closeSnapshot func() error) (response frame, err error) {
+	defer func() {
+		if closeSnapshot != nil {
+			err = errors.Join(err, closeSnapshot())
+		}
+	}()
 	if err := c.Ready(ctx); err != nil {
 		return frame{}, err
 	}
@@ -179,12 +186,23 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			}
 			return c.finishRun(ctx, receive)
 		}
-		return c.withDeadline(ctx, func() error {
+		err := c.withDeadline(ctx, func() error {
 			if err := send(); err != nil {
 				return err
 			}
 			return receive()
 		})
+		if err != nil || closeSnapshot == nil || response.Error != "" {
+			return err
+		}
+		sink.err = errors.Join(sink.err, closeSnapshot(), ctx.Err())
+		closeSnapshot = nil
+		// The complete response is drained. Give this short receipt its own
+		// deadline so even a canceled caller can decline it and retry later.
+		if err := c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace)); err != nil {
+			return err
+		}
+		return writeFrame(c.conn, frame{Operation: "snapshot-receipt", Accepted: sink.err == nil}, nil)
 	})
 	if err == nil && response.Error != "" {
 		err = fmt.Errorf("guest %s: %s", request.Operation, response.Error)

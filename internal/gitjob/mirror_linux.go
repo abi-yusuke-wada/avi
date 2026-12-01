@@ -27,6 +27,7 @@ type Mirror struct {
 	base      map[string]fileVersion
 	published map[string]bool // Paths shared with the host, including untracked files later ignored.
 	pending   map[string]mirrorConflict
+	review    hostReviewPolicy
 }
 
 type fileVersion struct {
@@ -228,7 +229,7 @@ func (m *Mirror) DescribeConflict(name string) string {
 		}
 	}
 	description := fmt.Sprintf("%q (worktree: %s, VM: %s", name, change(c.host), change(c.guest))
-	if RequiresHostReview(name) {
+	if m.review.requires(name) {
 		description += "; host tools may run this file, so the user must review the VM version"
 	}
 	return description + ")"
@@ -330,12 +331,18 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		}
 	}
 	sort.Strings(names[deletes:])
+	if len(names) > 0 {
+		m.review, err = m.direnvReview(ctx, root, contents, want)
+		if err != nil {
+			return m.conflicts(), err
+		}
+	}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return m.conflicts(), err
 		}
 		e := want[name]
-		if RequiresHostReview(name) {
+		if m.review.requires(name) {
 			host, err := m.observeHost(ctx, root, name)
 			if err != nil {
 				return m.conflicts(), err
@@ -402,12 +409,8 @@ func mirrorParent(root *os.File, name string, create bool) (*os.File, error) {
 			return nil, err
 		}
 		parent = os.NewFile(uintptr(fd), part)
-		_, err = os.Lstat(fmt.Sprintf("/proc/self/fd/%d/.git", fd))
-		if !errors.Is(err, fs.ErrNotExist) {
+		if err := checkCheckoutBoundary(parent); err != nil {
 			parent.Close()
-			if err == nil {
-				return nil, errHostChanged
-			}
 			return nil, err
 		}
 	}
@@ -430,6 +433,9 @@ func (m *Mirror) observeHostTo(ctx context.Context, root *os.File, name string, 
 			defer parent.Close()
 		}
 		current, _, err = hostVersionTo(ctx, fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)), out)
+		if err == nil {
+			err = checkMirrorParent(root, name, parent)
+		}
 	}
 	if errors.Is(err, errHostChanged) {
 		return fileVersion{kind: '!'}, nil
@@ -587,6 +593,9 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		}
 	}
 	if current == want.version {
+		if parent != nil {
+			return checkMirrorParent(root, name, parent)
+		}
 		return nil
 	}
 	if current != base {
@@ -622,26 +631,8 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		}
 		defer checked.file.Close()
 	}
-	visible, err := mirrorParent(root, name, false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return errHostChanged
-	}
-	if err != nil {
+	if err := checkMirrorParent(root, name, parent); err != nil {
 		return err
-	}
-	if visible != root {
-		defer visible.Close()
-	}
-	parentInfo, err := parent.Stat()
-	if err != nil {
-		return err
-	}
-	visibleInfo, err := visible.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(parentInfo, visibleInfo) {
-		return errHostChanged
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -653,13 +644,50 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 			}
 			return err
 		}
-		return nil
+	} else if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, want.version.digest, m.log); err != nil {
+		return err
 	}
-	if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, m.log); err != nil {
+	// Publication used the pinned descriptor. If an editor moved its directory,
+	// the change landed there; leave the original worktree path pending.
+	if err := checkMirrorParent(root, name, parent); err != nil {
 		return err
 	}
 	if want.version.kind == 0 {
 		pruneEmptyParents(root, name)
+	}
+	return nil
+}
+
+func checkMirrorParent(root *os.File, name string, pinned *os.File) error {
+	// Reopen the root by name as the worktree itself may also have moved.
+	publicRoot, err := os.OpenFile(root.Name(), syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		return errHostChanged
+	}
+	if err != nil {
+		return err
+	}
+	defer publicRoot.Close()
+	visible, err := mirrorParent(publicRoot, name, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errHostChanged
+	}
+	if err != nil {
+		return err
+	}
+	if visible != publicRoot {
+		defer visible.Close()
+	}
+	pinnedInfo, err := pinned.Stat()
+	if err != nil {
+		return err
+	}
+	visibleInfo, err := visible.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(pinnedInfo, visibleInfo) {
+		return errHostChanged
 	}
 	return nil
 }

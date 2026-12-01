@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,53 +20,94 @@ import (
 	"avi/internal/gitjob"
 )
 
-func TestRootFlakeIsDetected(t *testing.T) {
+func TestSessionSelectsFlakeFromCommandCheckout(t *testing.T) {
 	ctx := context.Background()
-	for _, testCase := range []struct {
-		name    string
-		header  tar.Header
-		content string
-		flake   string
+	dir := t.TempDir()
+	// Print the requested flake relative to the command checkout.
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nprintf 'flake%s' \"${5#path:\"$PWD\"}\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	archive := func(name string, rootType byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name+".tar")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := tar.NewWriter(f)
+		for _, header := range []tar.Header{
+			{Name: "dev/flake.nix", Typeflag: tar.TypeReg, Mode: 0600},
+			{Name: "flake.nix", Typeflag: rootType, Mode: 0600},
+		} {
+			if header.Typeflag == 0 {
+				continue
+			}
+			if header.Typeflag == tar.TypeSymlink {
+				header.Linkname = "dev/flake.nix"
+			}
+			if err := w.WriteHeader(&header); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(w.Close(), f.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	without, with := archive("no-root", 0), archive("with-root", tar.TypeReg)
+	link := archive("link", tar.TypeSymlink)
+	for _, tc := range []struct {
+		name, start, verification, requested, liveOutput, verifyOutput string
 	}{
-		{
-			name: "regular",
-			header: tar.Header{
-				Name: "flake.nix", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3,
-			},
-			content: "{}\n",
-			flake:   ".",
-		},
-		{
-			name: "symlink",
-			header: tar.Header{
-				Name: "flake.nix", Typeflag: tar.TypeSymlink, Linkname: "elsewhere", Mode: 0o777,
-			},
-		},
+		{"added root", without, with, "", "plain", "flake"},
+		{"removed root", with, without, "", "flake", "plain"},
+		{"symlink root", link, link, "", "plain", "plain"},
+		{"explicit flake", without, with, "dev#tools", "flake/dev#tools", "flake/dev#tools"},
 	} {
-		t.Run(testCase.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			archive, err := os.Create(filepath.Join(root, "snapshot.tar"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			writer := tar.NewWriter(archive)
-			if err := writer.WriteHeader(&testCase.header); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := writer.Write([]byte(testCase.content)); err != nil {
-				t.Fatal(err)
-			}
-			if err := errors.Join(writer.Close(), archive.Close()); err != nil {
-				t.Fatal(err)
-			}
 			g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: io.Discard}
-			if err := g.load(ctx, archive.Name(), ""); err != nil {
+			if err := g.load(ctx, tc.start, tc.requested); err != nil {
 				t.Fatal(err)
 			}
-			if g.flake != testCase.flake {
-				t.Fatalf("got flake %q, want %q", g.flake, testCase.flake)
+			output, code, err := g.run(ctx, g.checkout, "printf plain")
+			if err != nil || code != 0 || string(output) != tc.liveOutput {
+				t.Fatalf("run output %q, code %d, err %v", output, code, err)
+			}
+			output, code, err = g.verify(ctx, tc.verification, "printf plain")
+			if err != nil || code != 0 || string(output) != tc.verifyOutput {
+				t.Fatalf("verify output %q, code %d, err %v", output, code, err)
 			}
 		})
+	}
+}
+
+func TestOpenArchiveRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		f, _, err := openArchive(path)
+		if f != nil {
+			f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("open FIFO: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		// Wake the reader so a regression does not leak a blocked goroutine.
+		f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			f.Close()
+		}
+		t.Fatal("opening the FIFO waited for a writer")
 	}
 }
 
@@ -80,6 +122,8 @@ func TestGuestSession(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repo
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, output)
 		}
@@ -133,7 +177,7 @@ func TestGuestSession(t *testing.T) {
 		start        func(context.Context) (Result, error)
 	}{
 		{"run", "checkout/command-started", func(ctx context.Context) (Result, error) {
-			return client.Run(ctx, "echo partial >> code.txt && touch command-started && exec sleep 60")
+			return client.Run(ctx, "echo partial > command-started && exec sleep 60")
 		}},
 		{"verify", "verify-*/checkout/verify-started", func(ctx context.Context) (Result, error) {
 			return client.Verify(ctx, snapshot, "touch verify-started && exec sleep 60")
@@ -168,6 +212,12 @@ func TestGuestSession(t *testing.T) {
 			stopRun()
 			if err := <-runDone; !errors.Is(err, context.Canceled) {
 				t.Fatalf("guest command cancellation: %v", err)
+			}
+			if tc.name == "run" {
+				var patch bytes.Buffer
+				if err := client.Patch(ctx, &patch); err != nil || !strings.Contains(patch.String(), "+partial\n") {
+					t.Fatalf("missing edit from canceled command: %s, %v", &patch, err)
+				}
 			}
 		})
 	}
@@ -213,26 +263,61 @@ func TestGuestSession(t *testing.T) {
 		}
 	})
 
-	for _, request := range []struct {
-		name string
-		get  func(context.Context, io.Writer) error
-	}{
-		{"snapshot", client.Snapshot},
-		{"patch", client.Patch},
-	} {
-		t.Run(request.name+" output disk full", func(t *testing.T) {
-			err := request.get(ctx, fullDisk{})
-			if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrConnectionBroken) {
-				t.Fatalf("unwritable result destination: %v", err)
+	t.Run("snapshot manifest requires successful receipt", func(t *testing.T) {
+		for _, mode := range []string{"write", "close", "cancel", "success"} {
+			name := "receipt-" + mode
+			if r, err := client.Run(ctx, "touch "+name); err != nil || r.ExitCode != 0 {
+				t.Fatalf("create new file: %#v, %v", r, err)
 			}
-		})
-	}
+			exportCtx, stop := context.WithCancel(ctx)
+			var wantErr error
+			dest := testSnapshotSink{Writer: io.Discard}
+			if mode == "write" {
+				dest.Writer, wantErr = fullDisk{}, syscall.ENOSPC
+			}
+			if mode == "close" {
+				wantErr = syscall.ENOSPC
+			}
+			if mode == "cancel" {
+				wantErr = context.Canceled
+			}
+			closed := 0
+			dest.close = func() error {
+				closed++
+				if mode == "cancel" {
+					stop()
+				}
+				if mode == "close" {
+					return syscall.ENOSPC
+				}
+				return nil
+			}
+			err := client.Snapshot(exportCtx, dest)
+			stop()
+			if !errors.Is(err, wantErr) || errors.Is(err, ErrConnectionBroken) || closed != 1 {
+				t.Fatalf("%s receipt: %v, closed %d", mode, err, closed)
+			}
+			if r, err := client.Run(ctx, "echo "+name+" >> .gitignore"); err != nil || r.ExitCode != 0 {
+				t.Fatalf("ignore new file: %#v, %v", r, err)
+			}
+			_, found := guestSnapshotFiles(t, ctx, client)[name]
+			if found != (mode == "success") {
+				t.Fatalf("%s receipt: ignored file in next snapshot = %v", mode, found)
+			}
+		}
+	})
+	t.Run("patch output disk full", func(t *testing.T) {
+		err := client.Patch(ctx, fullDisk{})
+		if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrConnectionBroken) {
+			t.Fatalf("unwritable result destination: %v", err)
+		}
+	})
 	// Recover the same edits after the host has freed space for artifacts.
 	var patch bytes.Buffer
 	if err := client.Patch(ctx, &patch); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(patch.String(), " host edit\n+guest\n+partial\n") || strings.Contains(patch.String(), "+host edit") {
+	if !strings.Contains(patch.String(), " host edit\n+guest\n") || strings.Contains(patch.String(), "+host edit") {
 		t.Fatalf("patch should be based on the loaded snapshot, got:\n%s", patch.String())
 	}
 
@@ -243,7 +328,7 @@ func TestGuestSession(t *testing.T) {
 			t.Fatalf("add working files: %#v, %v", result, err)
 		}
 		files := guestSnapshotFiles(t, ctx, client)
-		if files["code.txt"] != "host edit\nguest\npartial\n" || files["new.txt"] != "added\n" {
+		if files["code.txt"] != "host edit\nguest\n" || files["new.txt"] != "added\n" {
 			t.Fatalf("snapshot missed working changes: %v", files)
 		}
 		if _, ok := files["ignored.tmp"]; ok {
@@ -310,6 +395,18 @@ type fullDisk struct{}
 
 func (fullDisk) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
 
+type testSnapshotSink struct {
+	io.Writer
+	close func() error
+}
+
+func (s testSnapshotSink) Close() error {
+	if s.close != nil {
+		return s.close()
+	}
+	return nil
+}
+
 func TestVerificationDiskFailureDrainsRemainingChunks(t *testing.T) {
 	content := bytes.Repeat([]byte("x"), 2*verifyChunkSize+7)
 	var stream bytes.Buffer
@@ -366,7 +463,7 @@ func TestWorkerKeepsCheckoutOnBrokenVerifyUpload(t *testing.T) {
 func guestSnapshotFiles(t *testing.T, ctx context.Context, client *Client) map[string]string {
 	t.Helper()
 	var exported bytes.Buffer
-	if err := client.Snapshot(ctx, &exported); err != nil {
+	if err := client.Snapshot(ctx, testSnapshotSink{Writer: &exported}); err != nil {
 		t.Fatal(err)
 	}
 	reader := tar.NewReader(&exported)

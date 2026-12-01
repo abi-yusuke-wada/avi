@@ -45,6 +45,18 @@ func TestJobTestSandboxConfiguration(t *testing.T) {
 	if mount < 0 || len(cmd.Args) < mount+3 || !slices.Equal(cmd.Args[mount+1:mount+3], []string{gitDir, gitDir}) {
 		t.Error("missing read-only mount of the trusted job Git directory")
 	}
+	const socket = "/nix/var/nix/daemon-socket/socket"
+	for i, arg := range cmd.Args {
+		if arg == "--ro-bind-try" || arg == "--ro-bind" || arg == "--bind" {
+			src := cmd.Args[i+1]
+			if rel, err := filepath.Rel(src, socket); err == nil && filepath.IsLocal(rel) {
+				t.Fatalf("mount %q includes the host Nix daemon socket", src)
+			}
+		}
+	}
+	if !slices.Contains(cmd.Args, "/nix/store") {
+		t.Error("missing Nix store for the job toolchain")
+	}
 }
 
 func TestJobTestRunsInSandbox(t *testing.T) {
@@ -89,6 +101,7 @@ test -s inside.txt
 test ! -e "$2"
 test ! -e "$3/secret"
 test -z "${AVI_UNLISTED+x}"
+test ! -e /nix/var/nix/daemon-socket
 awk -F: 'NR > 2 && $1 !~ /^ *lo$/ {exit 1}' /proc/net/dev
 go version
 make --version

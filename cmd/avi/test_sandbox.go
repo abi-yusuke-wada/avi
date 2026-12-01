@@ -32,9 +32,9 @@ func sandboxedTest(checkout, gitDir string, test []string) (*exec.Cmd, error) {
 		"--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
 	}
-	// System files and toolchains, read-only. NixOS exposes its profile
-	// through /run/current-system; the rest of /run stays hidden.
-	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/nix", "/run/current-system"} {
+	// Expose Nix packages and system profiles individually. Runtime state
+	// under /nix/var includes the host daemon socket even on a read-only mount.
+	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/nix/store", "/nix/var/nix/profiles/default", "/run/current-system"} {
 		args = append(args, "--ro-bind-try", dir, dir)
 	}
 	// The checkout's .git points here. Use only the path created by runJob.
