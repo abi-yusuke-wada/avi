@@ -1,5 +1,6 @@
 # Avi の開発ガイド
 
+- このプロジェクトのコードコメント、PR のコメント、Markdown ドキュメントは日本語で書きます。
 - Avi には、WSL 上の対話モード（`avi`）と単発ジョブ（`avi run`）があります。AWS では `infra/` の本番環境を用意していますが、Avi を AWS 上で動かす実装はまだありません。AWS 上での実行は、実エージェントによるデモを確認してから扱います。
 - Go、Git、GNU Make は Nix の開発シェルから使います。`.envrc` を確認して `direnv allow` で読み込むか、`nix --extra-experimental-features 'nix-command flakes' develop path:./nix` を実行します。ツールチェーンは `nix/` の flake で管理します。Avi と VM イメージは `make build vm` でビルドします。Avi 自体を対話モードで開発するときは `avi --flake nix` を使います。
 - 単発ジョブ（`avi run`）では、指定コミットをジョブ専用の一時ディレクトリにチェックアウトし、Codex CLI を `workspace-write` サンドボックスで起動します。Git ディレクトリはチェックアウトの外に置きます。Avi は同じチェックアウトで指定のテストを Bubblewrap のサンドボックス内で実行し、成果物を保存してから一時ディレクトリを削除します。元のリポジトリへの反映は人のレビュー後に行います。
