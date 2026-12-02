@@ -1,0 +1,621 @@
+package gitjob
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type mirrorFixture struct {
+	t                           *testing.T
+	ctx                         context.Context
+	repo, vm, scratch, baseline string
+	mirror                      *Mirror
+	sequence                    int
+}
+
+func newMirrorFixture(t *testing.T) *mirrorFixture {
+	t.Helper()
+	f := &mirrorFixture{t: t, ctx: context.Background(), repo: t.TempDir(), scratch: t.TempDir()}
+	f.vm = filepath.Join(f.scratch, "guest")
+	f.baseline = filepath.Join(f.scratch, "initial.tar")
+	f.git("init", "--quiet", "--template=")
+	return f
+}
+
+func (f *mirrorFixture) git(args ...string) string {
+	f.t.Helper()
+	out, err := gitOutput(f.ctx, f.repo, io.Discard, args...)
+	if err != nil {
+		f.t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func (f *mirrorFixture) start() {
+	f.t.Helper()
+	if err := Snapshot(f.ctx, f.repo, f.baseline, io.Discard); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := RestoreSnapshot(f.ctx, f.baseline, f.vm, io.Discard); err != nil {
+		f.t.Fatal(err)
+	}
+	var err error
+	f.mirror, err = NewMirror(f.ctx, f.repo, f.baseline, io.Discard)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *mirrorFixture) snapshot() string {
+	f.t.Helper()
+	f.sequence++
+	archive := filepath.Join(f.scratch, fmt.Sprintf("guest-%d.tar", f.sequence))
+	if err := Snapshot(f.ctx, f.vm, archive, io.Discard); err != nil {
+		f.t.Fatal(err)
+	}
+	return archive
+}
+
+func (f *mirrorFixture) apply(want ...string) string {
+	f.t.Helper()
+	archive := f.snapshot()
+	conflicts, err := f.mirror.Apply(f.ctx, archive)
+	if err != nil || !slices.Equal(conflicts, want) {
+		f.t.Fatalf("Apply: conflicts %q, wanted %q, err %v", conflicts, want, err)
+	}
+	return archive
+}
+
+func writeMirrorFile(t *testing.T, root, name, content string) {
+	t.Helper()
+	target := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkMirrorFile(t *testing.T, root, name, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(root, name))
+	if err != nil || string(got) != want {
+		t.Fatalf("%s = %q, %v; want %q", name, got, err, want)
+	}
+}
+
+func TestMirrorPublishesWorktreeAndPreservesIndex(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "dir/f", "staged")
+	if err := os.Chmod(filepath.Join(f.repo, "dir/f"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "remove", "old")
+	f.git("add", "--", "dir/f", "remove")
+	writeMirrorFile(t, f.repo, "dir/f", "changed before session")
+	f.start()
+	writeMirrorFile(t, f.vm, "dir/f", "binary\x00content")
+	if err := os.Chmod(filepath.Join(f.vm, "dir/f"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.vm, "new/nested", "new")
+	if err := os.Symlink("../dir/f", filepath.Join(f.vm, "new/link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.vm, "remove")); err != nil {
+		t.Fatal(err)
+	}
+	f.apply()
+	checkMirrorFile(t, f.repo, "dir/f", "binary\x00content")
+	checkMirrorFile(t, f.repo, "new/nested", "new")
+	if target, err := os.Readlink(filepath.Join(f.repo, "new/link")); err != nil || target != "../dir/f" {
+		t.Fatalf("symlink: %s, %v", target, err)
+	}
+	if mode, err := os.Stat(filepath.Join(f.repo, "dir/f")); err != nil || mode.Mode().Perm() != 0744 {
+		t.Fatalf("host mode: %v, %v", mode, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.repo, "remove")); !os.IsNotExist(err) {
+		t.Fatalf("file removal: %v", err)
+	}
+	if got := f.git("show", ":dir/f"); got != "staged" {
+		t.Fatalf("index overwritten: %q", got)
+	}
+	if got := f.git("ls-files"); got != "dir/f\nremove" {
+		t.Fatalf("index paths: %q", got)
+	}
+	writeMirrorFile(t, f.repo, "dir/f", "editor change after sync")
+	f.git("add", "--", "dir/f")
+	writeMirrorFile(t, f.vm, "new/nested", "newer")
+	f.apply()
+	checkMirrorFile(t, f.repo, "dir/f", "editor change after sync")
+	if got := f.git("show", ":dir/f"); got != "editor change after sync" {
+		t.Fatalf("concurrent git add lost: %q", got)
+	}
+}
+
+func TestMirrorConflictDecisionAppliesOnlyToReviewedVersions(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "base")
+	writeMirrorFile(t, f.repo, "b", "base")
+	f.start()
+	if err := os.Remove(filepath.Join(f.repo, "a")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "b", "mine")
+	writeMirrorFile(t, f.vm, "a", "guest")
+	writeMirrorFile(t, f.vm, "b", "guest")
+	writeMirrorFile(t, f.vm, "c", "safe")
+	f.apply("a", "b")
+	archive := f.apply("a", "b")
+	if _, err := os.Stat(filepath.Join(f.repo, "a")); !os.IsNotExist(err) {
+		t.Fatalf("host deletion overwritten: %v", err)
+	}
+	checkMirrorFile(t, f.repo, "c", "safe")
+	writeMirrorFile(t, f.repo, "b", "new edit since conflict")
+	if _, err := f.mirror.Resolve(f.ctx, archive, "b", false); err == nil {
+		t.Fatal("stale host decision accepted")
+	}
+	checkMirrorFile(t, f.repo, "b", "new edit since conflict")
+	writeMirrorFile(t, f.vm, "b", "guest also edited since review")
+	archive = f.snapshot()
+	if _, err := f.mirror.Resolve(f.ctx, archive, "b", false); err == nil {
+		t.Fatal("stale guest decision accepted")
+	}
+	if pending, err := f.mirror.Resolve(f.ctx, archive, "a", true); err != nil || !slices.Equal(pending, []string{"b"}) {
+		t.Fatalf("keep host: %v %v", pending, err)
+	}
+	if pending, err := f.mirror.Resolve(f.ctx, archive, "b", false); err != nil || len(pending) != 0 {
+		t.Fatalf("accept VM: %v %v", pending, err)
+	}
+	f.apply()
+	checkMirrorFile(t, f.repo, "b", "guest also edited since review")
+	if _, err := os.Stat(filepath.Join(f.repo, "a")); !os.IsNotExist(err) {
+		t.Fatalf("host deletion resurrected: %v", err)
+	}
+	if _, err := f.mirror.Resolve(f.ctx, archive, "c", false); err == nil {
+		t.Fatal("accepted decision on nonconflicting path")
+	}
+}
+
+func TestMirrorLeavesRedirectedIgnoredAndNestedPathsAlone(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(f.repo, "redirect")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, ".gitignore", "ignored\n")
+	writeMirrorFile(t, f.repo, "nested/.git", "gitdir: somewhere")
+	for _, name := range []string{"ignored", "nested/file", "redirect/file", "safe"} {
+		writeMirrorFile(t, f.vm, name, "guest")
+	}
+	f.apply("ignored", "nested/file", "redirect/file")
+	checkMirrorFile(t, f.repo, "safe", "guest")
+	if _, err := os.Stat(filepath.Join(outside, "file")); !os.IsNotExist(err) {
+		t.Fatalf("wrote through symlink: %v", err)
+	}
+}
+
+// An editor saves by renaming its new contents into place as the old inode is
+// being hashed. A conflict check must observe that directory-entry change.
+func TestHostVersionDetectsAtomicEditorSave(t *testing.T) {
+	root := t.TempDir()
+	writeMirrorFile(t, root, "source", "before")
+	writeMirrorFile(t, root, "replacement", "after")
+	path := filepath.Join(root, "source")
+	ctx := &onFirstRead{Context: context.Background(), run: func() {
+		if err := os.Rename(filepath.Join(root, "replacement"), path); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if _, _, err := hostVersion(ctx, path); !errors.Is(err, errHostChanged) {
+		t.Fatalf("expected concurrent edit, got %v", err)
+	}
+	checkMirrorFile(t, root, "source", "after")
+}
+
+type onFirstRead struct {
+	context.Context
+	run func()
+}
+
+func (c *onFirstRead) Err() error {
+	if c.run != nil {
+		action := c.run
+		c.run = nil
+		action()
+	}
+	return c.Context.Err()
+}
+
+func TestMirrorFileDirectoryReplacements(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "one")
+	writeMirrorFile(t, f.repo, "b/d/c", "two")
+	f.start()
+	if err := os.Remove(filepath.Join(f.vm, "a")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.vm, "a/sub/f", "dir")
+	if err := os.RemoveAll(filepath.Join(f.vm, "b")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.vm, "b", "file")
+	f.apply()
+	checkMirrorFile(t, f.repo, "b", "file")
+	checkMirrorFile(t, f.repo, "a/sub/f", "dir")
+}
+
+func TestMirrorConvergedDirectoryReplacement(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "b/d/c", "old")
+	writeMirrorFile(t, f.repo, "b/d/check.nix", "old")
+	f.start()
+	for _, dir := range []string{f.repo, f.vm} {
+		if err := os.RemoveAll(filepath.Join(dir, "b")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, dir, "b", "replacement")
+	}
+	f.apply()
+	f.apply()
+	checkMirrorFile(t, f.repo, "b", "replacement")
+}
+
+func TestMirrorDeletionUnderSymlinkStillConflicts(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "b/d/c", "old")
+	f.start()
+	for _, dir := range []string{f.repo, f.vm} {
+		if err := os.RemoveAll(filepath.Join(dir, "b")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := t.TempDir()
+	writeMirrorFile(t, outside, "d/c", "keep")
+	if err := os.Symlink(outside, filepath.Join(f.repo, "b")); err != nil {
+		t.Fatal(err)
+	}
+	f.apply("b/d/c")
+	checkMirrorFile(t, outside, "d/c", "keep")
+}
+
+func TestMirrorExcludesActualGitDirectories(t *testing.T) {
+	f := newMirrorFixture(t)
+	common := filepath.Join(f.repo, "shared")
+	if err := os.Rename(filepath.Join(f.repo, ".git"), common); err != nil {
+		t.Fatal(err)
+	}
+	head, err := os.ReadFile(filepath.Join(common, "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktreeGit := filepath.Join(f.repo, "worktree-data")
+	writeMirrorFile(t, f.repo, ".git", "gitdir: "+worktreeGit+"\n")
+	writeMirrorFile(t, worktreeGit, "HEAD", string(head))
+	writeMirrorFile(t, worktreeGit, "commondir", "../shared\n")
+	for _, dir := range []string{worktreeGit, common} {
+		writeMirrorFile(t, dir, "avi-test-marker", "host only")
+	}
+	f.start()
+	for _, dir := range []string{"worktree-data", "shared"} {
+		if _, err := os.Lstat(filepath.Join(f.vm, dir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s included in VM checkout: %v", dir, err)
+		}
+		writeMirrorFile(t, f.vm, dir+"/avi-test-marker", "VM")
+		writeMirrorFile(t, f.vm, dir+"/avi-test-add", "VM")
+	}
+	writeMirrorFile(t, f.vm, "shared-project/regular", "wanted")
+	f.apply()
+	for _, dir := range []string{worktreeGit, common} {
+		checkMirrorFile(t, dir, "avi-test-marker", "host only")
+		if _, err := os.Lstat(filepath.Join(dir, "avi-test-add")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("changed Git directory %q: %v", dir, err)
+		}
+	}
+	checkMirrorFile(t, f.repo, "shared-project/regular", "wanted")
+}
+
+func checkedPublishFile(t *testing.T, dest string) *checkedHostFile {
+	t.Helper()
+	ctx := context.Background()
+	expected, mode, err := hostVersion(ctx, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, err := pinHostVersion(ctx, dest, expected, mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { checked.file.Close() })
+	return checked
+}
+
+func TestPublishPreservesSaveAfterFinalCheck(t *testing.T) {
+	for _, action := range []string{"replace", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "work")
+			writeMirrorFile(t, dir, "work", "before")
+			checked := checkedPublishFile(t, dest)
+			var staged string
+			if action == "replace" {
+				staged = filepath.Join(dir, "staged")
+				writeMirrorFile(t, dir, "staged", "VM")
+			}
+			writeMirrorFile(t, dir, "editor", "after check")
+			if err := os.Rename(filepath.Join(dir, "editor"), dest); err != nil {
+				t.Fatal(err)
+			}
+			if err := publishExisting(context.Background(), dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard); !errors.Is(err, errHostChanged) {
+				t.Fatalf("expected conflict, got %v", err)
+			}
+			checkMirrorFile(t, dir, "work", "after check")
+		})
+	}
+}
+
+func TestPublishRetainsBothConcurrentSaves(t *testing.T) {
+	for _, action := range []string{"replace", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			dir := f.repo
+			dest := filepath.Join(dir, "work")
+			writeMirrorFile(t, dir, "work", "before")
+			checked := checkedPublishFile(t, dest)
+			writeMirrorFile(t, dir, "new", "save one")
+			if err := os.Rename(filepath.Join(dir, "new"), dest); err != nil {
+				t.Fatal(err)
+			}
+			ctx := &onFirstRead{Context: context.Background(), run: func() {
+				writeMirrorFile(t, dir, "work", "save two")
+			}}
+			var staged string
+			if action == "replace" {
+				staged = filepath.Join(f.scratch, "staged")
+				writeMirrorFile(t, f.scratch, "staged", "VM")
+			}
+			err := publishExisting(ctx, dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard)
+			held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
+			if err == nil || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+				t.Fatalf("expected retained save and its recovery path: %v, files %v, glob error %v", err, held, globErr)
+			}
+			checkMirrorFile(t, filepath.Dir(held[0]), "version", "save one")
+			checkMirrorFile(t, dir, "work", "save two")
+			f.start()
+			rescue := filepath.Base(filepath.Dir(held[0]))
+			if _, err := os.Lstat(filepath.Join(f.vm, rescue)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("recovery reached VM: %v", err)
+			}
+			writeMirrorFile(t, f.vm, rescue+"/version", "VM")
+			f.apply()
+			checkMirrorFile(t, filepath.Dir(held[0]), "version", "save one")
+		})
+	}
+}
+
+func TestPublishKeepsConcurrentRemoval(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+	writeMirrorFile(t, dir, "work", "before")
+	checked := checkedPublishFile(t, dest)
+	writeMirrorFile(t, dir, "staged", "VM")
+	ctx := &onFirstRead{Context: context.Background(), run: func() {
+		if err := os.Remove(dest); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				t.Skip("file exchange unavailable")
+			}
+			t.Fatal(err)
+		}
+	}}
+	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("concurrent deletion was lost: %v", err)
+	}
+}
+
+func TestMirrorRetainsWritesThroughOpenDescriptor(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "open", "base")
+	f.start()
+	fd, err := os.OpenFile(filepath.Join(f.repo, "open"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	writeMirrorFile(t, f.vm, "open", "VM")
+	pending, err := f.mirror.Apply(f.ctx, f.snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fd.WriteString(" edited later"); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Equal(pending, []string{"open"}) {
+		checkMirrorFile(t, f.repo, "open", "base edited later")
+	} else {
+		// A filesystem without leases publishes the VM file and retains the
+		// old inode for writers in a host-only recovery directory.
+		held, err := filepath.Glob(filepath.Join(f.repo, ".avi-held-*", "version"))
+		if len(pending) != 0 || err != nil || len(held) != 1 {
+			t.Fatalf("open writer not preserved: pending=%v held=%v err=%v", pending, held, err)
+		}
+		checkMirrorFile(t, filepath.Dir(held[0]), "version", "base edited later")
+	}
+}
+
+func TestMirrorRejectsTruncatedSnapshotBeforeDeletingHostFiles(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "existing", "keep")
+	f.start()
+	if err := os.Remove(filepath.Join(f.vm, "existing")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.vm, "zeros", string(make([]byte, 2048)))
+	archive := f.snapshot()
+	info, err := os.Stat(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The zero-filled final entry resembles a trailer after truncation.
+	if err := os.Truncate(archive, info.Size()-1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.mirror.Apply(f.ctx, archive); err == nil {
+		t.Fatal("accepted truncated snapshot")
+	}
+	checkMirrorFile(t, f.repo, "existing", "keep")
+	if _, err := os.Stat(filepath.Join(f.repo, "zeros")); !os.IsNotExist(err) {
+		t.Fatalf("partial addition: %v", err)
+	}
+}
+
+func TestMirrorHoldsHostExecutedFilesForReview(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "nix/flake.nix", "{ }")
+	writeMirrorFile(t, f.repo, "main.go", "package main")
+	f.start()
+	writeMirrorFile(t, f.vm, "nix/flake.nix", "{ shellHook = \"run on host\"; }")
+	writeMirrorFile(t, f.vm, ".claude/settings.json", "{}")
+	writeMirrorFile(t, f.vm, "main.go", "package main // edited")
+	archive := f.apply(".claude/settings.json", "nix/flake.nix")
+	checkMirrorFile(t, f.repo, "main.go", "package main // edited")
+	checkMirrorFile(t, f.repo, "nix/flake.nix", "{ }")
+	if _, err := os.Lstat(filepath.Join(f.repo, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("unreviewed agent settings reached the host: %v", err)
+	}
+	want := `"nix/flake.nix" (worktree: unchanged, VM: edited; host tools may run this file, so the user must review the VM version)`
+	if got := f.mirror.DescribeConflict("nix/flake.nix"); got != want {
+		t.Fatalf("description %q, want %q", got, want)
+	}
+	if pending, err := f.mirror.Resolve(f.ctx, archive, "nix/flake.nix", false); err != nil || !slices.Equal(pending, []string{".claude/settings.json"}) {
+		t.Fatalf("accept VM: %v %v", pending, err)
+	}
+	checkMirrorFile(t, f.repo, "nix/flake.nix", "{ shellHook = \"run on host\"; }")
+	if _, err := f.mirror.Resolve(f.ctx, archive, ".claude/settings.json", true); err != nil {
+		t.Fatal(err)
+	}
+	f.apply()
+	if _, err := os.Lstat(filepath.Join(f.repo, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("kept host version was replaced: %v", err)
+	}
+	writeMirrorFile(t, f.vm, ".claude/settings.json", "{\"hooks\": {}}")
+	f.apply(".claude/settings.json")
+}
+
+func TestRequiresHostReview(t *testing.T) {
+	for name, want := range map[string]bool{
+		".envrc": true, "sub/.envrc.local": true, "flake.nix": true, "nix/vm-guest.nix": true, "flake.lock": true,
+		".claude/settings.json": true, ".vscode/tasks.json": true, ".husky/pre-commit": true, ".mcp.json": true,
+		"main.go": false, "Makefile": false, "docs/claude.md": false, "nixos.txt": false,
+	} {
+		if got := RequiresHostReview(name); got != want {
+			t.Errorf("RequiresHostReview(%q) = %t, want %t", name, got, want)
+		}
+	}
+}
+
+func TestConflictDiffUsesReviewedVersions(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "edit.nix", "baseline\n")
+	writeMirrorFile(t, f.repo, "delete.nix", "old\n")
+	f.start()
+	writeMirrorFile(t, f.repo, "edit.nix", "editor save\n")
+	writeMirrorFile(t, f.vm, "edit.nix", "VM revision\n")
+	writeMirrorFile(t, f.vm, "add.nix", "new\n")
+	if err := os.Remove(filepath.Join(f.vm, "delete.nix")); err != nil {
+		t.Fatal(err)
+	}
+	after := f.apply("add.nix", "delete.nix", "edit.nix")
+	var diff strings.Builder
+	if err := f.mirror.WriteConflictDiff(f.ctx, after, &diff); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"add.nix"`, "+new\n", `"delete.nix"`, "-old\n", `"edit.nix"`, "-editor save\n", "+VM revision\n"} {
+		if !strings.Contains(diff.String(), want) {
+			t.Fatalf("missing %q from review:\n%s", want, diff.String())
+		}
+	}
+	checkMirrorFile(t, f.repo, "edit.nix", "editor save\n")
+	checkMirrorFile(t, f.repo, "delete.nix", "old\n")
+	if _, err := os.Stat(filepath.Join(f.repo, "add.nix")); !os.IsNotExist(err) {
+		t.Fatalf("addition reached the host: %v", err)
+	}
+	writeMirrorFile(t, f.vm, "edit.nix", "later VM revision\n")
+	if err := f.mirror.WriteConflictDiff(f.ctx, f.snapshot(), io.Discard); err == nil {
+		t.Fatal("produced review for unobserved VM content")
+	}
+	writeMirrorFile(t, f.repo, "edit.nix", "later host save\n")
+	if err := f.mirror.WriteConflictDiff(f.ctx, after, io.Discard); err == nil {
+		t.Fatal("produced review for unobserved host content")
+	}
+}
+
+func TestConflictDiffOmitsBinaryAndUnavailableContents(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	writeMirrorFile(t, f.repo, ".gitignore", "cache\n")
+	writeMirrorFile(t, f.repo, "cache", "private host cache")
+	writeMirrorFile(t, f.vm, "cache", "guest copy")
+	writeMirrorFile(t, f.vm, "data.nix", "binary content\x00")
+	after := f.apply("cache", "data.nix")
+	var review strings.Builder
+	if err := f.mirror.WriteConflictDiff(f.ctx, after, &review); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"unavailable", "Binary", "SHA-256"} {
+		if !strings.Contains(review.String(), want) {
+			t.Fatalf("missing %q from review: %s", want, review.String())
+		}
+	}
+	for _, unwanted := range []string{"private host cache", "guest copy", "binary content", "\x00"} {
+		if strings.Contains(review.String(), unwanted) {
+			t.Fatalf("unexpected file contents %q in review", unwanted)
+		}
+	}
+}
+
+func TestConflictDiffQuotesSymlinkTargets(t *testing.T) {
+	f := newMirrorFixture(t)
+	const oldTarget = "old\tname"
+	const newTarget = "new\n\"name"
+	if err := os.Symlink(oldTarget, filepath.Join(f.repo, "link.nix")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, ".envrc", "script.sh")
+	f.start()
+	for name, target := range map[string]string{"link.nix": newTarget, ".envrc": "script.sh"} {
+		path := filepath.Join(f.vm, name)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive := f.apply(".envrc", "link.nix")
+	var diff strings.Builder
+	if err := f.mirror.WriteConflictDiff(f.ctx, archive, &diff); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{oldTarget, newTarget, "script.sh"} {
+		if !strings.Contains(diff.String(), "symbolic link to "+strconv.Quote(target)) {
+			t.Fatalf("missing link target %q in %s", target, &diff)
+		}
+	}
+	if strings.Contains(diff.String(), oldTarget) || strings.Contains(diff.String(), newTarget) {
+		t.Fatalf("unescaped link target in %s", &diff)
+	}
+}

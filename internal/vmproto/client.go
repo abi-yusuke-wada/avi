@@ -8,10 +8,15 @@ import (
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"time"
 )
 
 const commandCancelGrace = 4 * time.Second
+
+// ErrConnectionBroken means the guest stream is no longer usable, including
+// for a final snapshot or patch.
+var ErrConnectionBroken = errors.New("guest connection lost")
 
 // Client exchanges sequential requests with one guest worker.
 type Client struct {
@@ -50,31 +55,54 @@ func (c *Client) Ready(ctx context.Context) error {
 }
 
 func (c *Client) Load(ctx context.Context, archivePath, flake string) error {
-	file, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("open repository snapshot: %w", err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxArchive {
-		return fmt.Errorf("repository snapshot must be a regular file between 1 and %d bytes", maxArchive)
-	}
 	if len(flake) > 4096 {
 		return errors.New("development shell reference exceeds 4096 bytes")
 	}
-	_, err = c.exchange(ctx, frame{Operation: "load", Size: info.Size(), Flake: flake}, file, io.Discard, 0)
+	file, size, err := openArchive(archivePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = c.exchange(ctx, frame{Operation: "load", Size: size, Flake: flake}, file, io.Discard, 0, nil)
 	return err
 }
 
+func openArchive(path string) (*os.File, int64, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open repository snapshot: %w", err)
+	}
+	info, err := file.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxArchive) {
+		err = fmt.Errorf("repository snapshot must be a regular file between 1 and %d bytes", maxArchive)
+	}
+	if err != nil {
+		file.Close()
+		return nil, 0, err
+	}
+	return file, info.Size(), nil
+}
+
 func (c *Client) Run(ctx context.Context, command string) (Result, error) {
-	if len(command) == 0 || len(command) > maxCommand {
+	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
+}
+
+// Verify runs a command against a disposable checkout of the supplied worktree.
+func (c *Client) Verify(ctx context.Context, hostArchive, command string) (Result, error) {
+	file, size, err := openArchive(hostArchive)
+	if err != nil {
+		return Result{ExitCode: -1}, err
+	}
+	defer file.Close()
+	return c.command(ctx, frame{Operation: "verify", Size: size, Command: command}, file)
+}
+
+func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Result, error) {
+	if len(request.Command) == 0 || len(request.Command) > maxCommand {
 		return Result{ExitCode: -1}, fmt.Errorf("command must contain between 1 and %d bytes", maxCommand)
 	}
 	var output bytes.Buffer
-	f, err := c.exchange(ctx, frame{Operation: "run", Command: command}, nil, &output, maxOutput)
+	f, err := c.exchange(ctx, request, body, &output, maxOutput, nil)
 	code := f.ExitCode
 	if err != nil && f.Operation == "" {
 		code = -1
@@ -82,15 +110,29 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 	return Result{Output: output.String(), ExitCode: code}, errors.Join(ctx.Err(), err)
 }
 
-func (c *Client) Patch(ctx context.Context, w io.Writer) error {
-	_, err := c.exchange(ctx, frame{Operation: "patch"}, nil, w, maxPatch)
+// Snapshot closes the destination on every path. A successful close is part
+// of the receipt that commits the exported paths to the guest's manifest.
+func (c *Client) Snapshot(ctx context.Context, w io.WriteCloser) error {
+	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive, w.Close)
 	return err
 }
 
-func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w io.Writer, limit int64) (response frame, err error) {
+func (c *Client) Patch(ctx context.Context, w io.Writer) error {
+	_, err := c.exchange(ctx, frame{Operation: "patch"}, nil, w, maxPatch, nil)
+	return err
+}
+
+func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w io.Writer, limit int64, closeSnapshot func() error) (response frame, err error) {
+	defer func() {
+		if closeSnapshot != nil {
+			err = errors.Join(err, closeSnapshot())
+		}
+	}()
 	if err := c.Ready(ctx); err != nil {
 		return frame{}, err
 	}
+	var sourceErr error
+	sink := drainingWriter{dst: w}
 	err = c.useConn(ctx, func() error {
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
@@ -114,11 +156,29 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			if f.Operation != request.Operation {
 				return fmt.Errorf("received guest %q response for %q", f.Operation, request.Operation)
 			}
-			if err := readBody(c.conn, w, f.Size, limit); err != nil {
+			if err := readBody(c.conn, &sink, f.Size, limit); err != nil {
 				return fmt.Errorf("read guest %s response body: %w", request.Operation, err)
 			}
 			response = f
 			return nil
+		}
+		if request.Operation == "verify" {
+			// Finish the in-flight chunk, then send an abort marker if canceled.
+			// A write failure beyond the grace period is a transport failure.
+			err := c.commandIO(ctx, func() error {
+				return c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace))
+			}, func() error {
+				if err := writeHeader(c.conn, request); err != nil {
+					return err
+				}
+				var wireErr error
+				sourceErr, wireErr = sendVerifyChunks(ctx, c.conn, body, request.Size)
+				return wireErr
+			})
+			if err != nil {
+				return fmt.Errorf("send verification snapshot: %w", err)
+			}
+			return c.finishRun(ctx, receive)
 		}
 		if request.Operation == "run" {
 			if err := c.withDeadline(ctx, send); err != nil {
@@ -126,17 +186,28 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			}
 			return c.finishRun(ctx, receive)
 		}
-		return c.withDeadline(ctx, func() error {
+		err := c.withDeadline(ctx, func() error {
 			if err := send(); err != nil {
 				return err
 			}
 			return receive()
 		})
+		if err != nil || closeSnapshot == nil || response.Error != "" {
+			return err
+		}
+		sink.err = errors.Join(sink.err, closeSnapshot(), ctx.Err())
+		closeSnapshot = nil
+		// The complete response is drained. Give this short receipt its own
+		// deadline so even a canceled caller can decline it and retry later.
+		if err := c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace)); err != nil {
+			return err
+		}
+		return writeFrame(c.conn, frame{Operation: "snapshot-receipt", Accepted: sink.err == nil}, nil)
 	})
 	if err == nil && response.Error != "" {
 		err = fmt.Errorf("guest %s: %s", request.Operation, response.Error)
 	}
-	return response, err
+	return response, errors.Join(sourceErr, sink.err, err)
 }
 
 func (c *Client) useConn(ctx context.Context, operation func() error) error {
@@ -158,8 +229,9 @@ func (c *Client) useConn(ctx context.Context, operation func() error) error {
 			err = errors.Join(ctx.Err(), err)
 		}
 		// A failed transfer may have consumed only part of a frame.
-		c.broken = err
+		c.broken = errors.Join(ErrConnectionBroken, err)
 		_ = c.conn.Close()
+		return c.broken
 	}
 	return err
 }
@@ -172,13 +244,9 @@ func (c *Client) withDeadline(ctx context.Context, operation func() error) error
 }
 
 func (c *Client) finishRun(ctx context.Context, receive func() error) error {
-	deadline, ok := ctx.Deadline()
-	if ok {
-		deadline = deadline.Add(commandCancelGrace)
-	}
 	// Drain the command's response even if its caller has canceled. A
 	// complete exchange leaves the connection available to collect a patch.
-	return c.boundedIO(ctx, deadline, func() error {
+	return c.commandIO(ctx, func() error {
 		if err := c.conn.SetDeadline(time.Now().Add(commandCancelGrace)); err != nil {
 			return err
 		}
@@ -187,6 +255,14 @@ func (c *Client) finishRun(ctx context.Context, receive func() error) error {
 		}
 		return nil
 	}, receive)
+}
+
+func (c *Client) commandIO(ctx context.Context, interrupt, operation func() error) error {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		deadline = deadline.Add(commandCancelGrace)
+	}
+	return c.boundedIO(ctx, deadline, interrupt, operation)
 }
 
 func (c *Client) boundedIO(ctx context.Context, deadline time.Time, interrupt, operation func() error) error {

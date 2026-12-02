@@ -4,11 +4,112 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestArchiveSnapshotEntryRetriesEntryRemovedAfterLstat(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		dir := t.TempDir()
+		source := filepath.Join(dir, "selected")
+		if symlink {
+			if err := os.Symlink("target", source); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeMirrorFile(t, dir, "selected", "data")
+		}
+		info, err := os.Lstat(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(source); err != nil {
+			t.Fatal(err)
+		}
+		_, err = archiveSnapshotEntry(context.Background(), tar.NewWriter(io.Discard), source, "selected", info)
+		if !errors.Is(err, errHostChanged) {
+			t.Fatalf("expected snapshot retry when selected %s disappeared, got %v", info.Mode(), err)
+		}
+	}
+}
+
+func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	writeMirrorFile(t, f.repo, ".git/info/exclude", "private-cache\n")
+	writeMirrorFile(t, f.repo, "private-cache", "local")
+	writeMirrorFile(t, f.vm, "private-cache", "guest")
+	archive := f.apply("private-cache")
+	if _, err := f.mirror.Resolve(f.ctx, archive, "private-cache", true); err != nil {
+		t.Fatal(err)
+	}
+	verified := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := tar.NewReader(r).Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected empty snapshot after keeping local cache: %v", err)
+	}
+}
+
+func TestSnapshotWorktreeOmitsNewNestedCheckout(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "nested/old", "shared initially")
+	writeMirrorFile(t, f.repo, "plain", "shared")
+	f.start()
+	nested := filepath.Join(f.repo, "nested")
+	if _, err := gitOutput(f.ctx, nested, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "nested/old", "nested checkout data")
+	writeMirrorFile(t, f.repo, ".gitignore", "nested/\nplain\n")
+	archive := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries["plain"].version.kind != tar.TypeReg || entries[".gitignore"].version.kind != tar.TypeReg {
+		t.Fatalf("verification snapshot contains unexpected files: %v", entries)
+	}
+}
+
+func TestSnapshotWorktreeOmitsPreviouslySharedGitlinkChildren(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/previous", "shared")
+	f.start()
+	// Gitlinks define a checkout boundary even before the submodule is initialized.
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	archive := filepath.Join(f.scratch, "verification.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := tar.NewReader(r).Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("snapshot included a retained submodule file: %v", err)
+	}
+}
 
 func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 	ctx := context.Background()
@@ -108,13 +209,55 @@ func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 		t.Fatalf("restored working contents are %q, %v", data, err)
 	}
 	var diff bytes.Buffer
-	if err := Diff(ctx, checkout, baseline, &diff, &log); err != nil || diff.Len() != 0 {
+	if err := Diff(ctx, checkout, "", baseline, &diff, &log); err != nil || diff.Len() != 0 {
 		t.Fatalf("restored snapshot is dirty: %v\n%s", err, &diff)
 	}
 	write(checkout, "new.txt", "VM edit\n", 0o600)
-	if err := Diff(ctx, checkout, baseline, &diff, &log); err != nil || !strings.Contains(diff.String(), "+VM edit\n") {
+	if err := Diff(ctx, checkout, "", baseline, &diff, &log); err != nil || !strings.Contains(diff.String(), "+VM edit\n") {
 		t.Fatalf("expected VM edit in patch: %v\n%s", err, &diff)
 	}
+}
+
+func TestSnapshotRoundTripWithGuestUmask(t *testing.T) {
+	// The VM worker has UMask=0077. Change this process-wide setting only
+	// in a subprocess dedicated to this test.
+	if os.Getenv("AVI_TEST_GUEST_UMASK") != "1" {
+		cmd := exec.Command("sh", "-c", `umask 077 && exec "$@"`, "guest-test",
+			os.Args[0], "-test.run=^TestSnapshotRoundTripWithGuestUmask$")
+		cmd.Env = append(os.Environ(), "AVI_TEST_GUEST_UMASK=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("guest umask test: %v\n%s", err, output)
+		}
+		return
+	}
+	f := newMirrorFixture(t)
+	for name, mode := range map[string]os.FileMode{"script.sh": 0o755, "readme.txt": 0o644} {
+		writeMirrorFile(t, f.repo, name, "original\n")
+		if err := os.Chmod(filepath.Join(f.repo, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkMode := func(name string, want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(filepath.Join(f.repo, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s: host mode %#o, want %#o", name, got, want)
+		}
+	}
+
+	f.start()
+	f.apply()
+	checkMode("script.sh", 0o755)
+	checkMode("readme.txt", 0o644)
+
+	if err := os.Chmod(filepath.Join(f.vm, "script.sh"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.apply()
+	checkMode("script.sh", 0o644)
 }
 
 func TestExtractSnapshotRejectsEscapes(t *testing.T) {

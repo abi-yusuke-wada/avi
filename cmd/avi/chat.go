@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -63,8 +62,7 @@ func chatCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprint(stdout, "avi> ")
-	input := bufio.NewReader(stdin)
-	prompt, err := input.ReadString('\n')
+	prompt, err := readLine(stdin)
 	if err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(stderr, "avi: read first message:", err)
 		return 1
@@ -72,9 +70,6 @@ func chatCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return 0
-	}
-	if input.Buffered() != 0 {
-		stdin = input
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -107,7 +102,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	}
 	defer func() { jobErr = errors.Join(jobErr, os.RemoveAll(scratch)) }()
 	archive := filepath.Join(scratch, "checkout.tar")
-	if err := gitjob.Snapshot(ctx, ".", archive, stderr); err != nil {
+	if err := gitjob.Snapshot(ctx, ".", archive, stderr, scratch); err != nil {
 		return err
 	}
 	out, err := chatOutputDir(opts.out, claude.stateRoot)
@@ -125,6 +120,10 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		return err
 	}
 	defer func() { jobErr = errors.Join(jobErr, commandsLog.Close()) }()
+	mirror, err := gitjob.NewMirror(ctx, ".", archive, runLog, scratch, out)
+	if err != nil {
+		return err
+	}
 
 	fmt.Fprintln(stdout, "Starting the work VM…")
 	bootCtx, cancelBoot := context.WithTimeout(ctx, 3*time.Minute)
@@ -143,6 +142,14 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	if err := client.Load(ctx, archive, opts.flake); err != nil {
 		return fmt.Errorf("load repository in VM: %w", err)
 	}
+	worktree := &liveWorktree{guest: client, mirror: mirror, scratch: scratch, out: out}
+	defer func() {
+		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		jobErr = errors.Join(jobErr, worktree.publish(publishCtx))
+	}()
+	// Save the review artifact first, even if an interrupted tool left edits
+	// to publish or the final worktree transfer times out.
 	defer func() {
 		patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
@@ -158,7 +165,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	if err := os.Mkdir(bridgeDir, 0o700); err != nil {
 		return fmt.Errorf("create VM tool directory: %w", err)
 	}
-	closeTools, err := serveVMTools(ctx, filepath.Join(bridgeDir, "tools.sock"), client, commandsLog)
+	closeTools, err := serveVMTools(ctx, filepath.Join(bridgeDir, "tools.sock"), worktree, commandsLog)
 	if err != nil {
 		return err
 	}
@@ -166,6 +173,26 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	claude.bridgeDir = bridgeDir
 
 	return claude.chat(ctx, prompt, stdin, stdout, stderr)
+}
+
+// readLine reads one byte at a time so input after the first line, such as a
+// multiline paste, stays in the terminal for Claude Code. Passing the original
+// file keeps Claude's standard input a terminal.
+func readLine(r io.Reader) (string, error) {
+	var line []byte
+	var b [1]byte
+	for {
+		n, err := r.Read(b[:])
+		if n == 1 {
+			line = append(line, b[0])
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+		}
+		if err != nil {
+			return string(line), err
+		}
+	}
 }
 
 func chatOutputDir(requested, stateRoot string) (string, error) {

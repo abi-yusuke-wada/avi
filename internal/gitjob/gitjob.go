@@ -12,9 +12,11 @@ import (
 	"time"
 )
 
-// Checkout creates a detached checkout at a new, caller-owned workdir. The
-// caller removes the job directory after the job, including on setup failure.
-func Checkout(ctx context.Context, source, revision, workdir string, log io.Writer) (string, error) {
+// Checkout creates a detached checkout at a new, caller-owned workdir. Its Git
+// directory is the new gitDir outside the workdir, so an agent editing the
+// workdir cannot change the configuration that Diff later runs with. The
+// caller removes both directories after the job, including on setup failure.
+func Checkout(ctx context.Context, source, revision, workdir, gitDir string, log io.Writer) (string, error) {
 	commit, err := gitOutput(ctx, source, log, "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve revision %q: %w", revision, err)
@@ -30,16 +32,19 @@ func Checkout(ctx context.Context, source, revision, workdir string, log io.Writ
 	if err := os.Mkdir(workdir, 0o700); err != nil {
 		return "", fmt.Errorf("create checkout directory: %w", err)
 	}
-	if err := runGit(ctx, workdir, "", log, log, "init", "--quiet", "--template=", "--object-format="+objectFormat); err != nil {
+	if err := runGit(ctx, workdir, nil, log, log,
+		"init", "--quiet", "--template=", "--object-format="+objectFormat, "--separate-git-dir="+gitDir,
+	); err != nil {
 		return "", fmt.Errorf("initialize checkout: %w", err)
 	}
-	if err := runGit(ctx, workdir, "", log, log,
+	env := repositoryEnv(workdir, gitDir)
+	if err := runGit(ctx, workdir, env, log, log,
 		"fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-gc", "--no-write-fetch-head",
 		"--", sourceGitDir, commit,
 	); err != nil {
 		return "", fmt.Errorf("fetch base commit: %w", err)
 	}
-	if err := runGit(ctx, workdir, "", log, log, "checkout", "--detach", "--no-recurse-submodules", commit); err != nil {
+	if err := runGit(ctx, workdir, env, log, log, "checkout", "--detach", "--no-recurse-submodules", commit); err != nil {
 		return "", fmt.Errorf("check out base commit: %w", err)
 	}
 	return commit, nil
@@ -47,7 +52,8 @@ func Checkout(ctx context.Context, source, revision, workdir string, log io.Writ
 
 // Diff writes the final working tree changes against commit, including new
 // nonignored files. A temporary index leaves the checkout's index untouched.
-func Diff(ctx context.Context, workdir, commit string, patch, log io.Writer) (err error) {
+// A nonempty gitDir is used instead of whatever .git the workdir contains.
+func Diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Writer) (err error) {
 	indexDir, err := os.MkdirTemp(filepath.Dir(workdir), "avi-index-")
 	if err != nil {
 		return fmt.Errorf("create temporary index directory: %w", err)
@@ -61,13 +67,14 @@ func Diff(ctx context.Context, workdir, commit string, patch, log io.Writer) (er
 	if err != nil {
 		return fmt.Errorf("resolve temporary index path: %w", err)
 	}
-	if err := runGit(ctx, workdir, index, log, log, "read-tree", commit); err != nil {
+	env := append(repositoryEnv(workdir, gitDir), "GIT_INDEX_FILE="+index)
+	if err := runGit(ctx, workdir, env, log, log, "read-tree", commit); err != nil {
 		return fmt.Errorf("initialize temporary index: %w", err)
 	}
-	if err := runGit(ctx, workdir, index, log, log, "add", "--all", "--", "."); err != nil {
+	if err := runGit(ctx, workdir, env, log, log, "add", "--all", "--", "."); err != nil {
 		return fmt.Errorf("record checkout changes: %w", err)
 	}
-	if err := runGit(ctx, workdir, index, patch, log,
+	if err := runGit(ctx, workdir, env, patch, log,
 		"diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
 		"--src-prefix=a/", "--dst-prefix=b/", commit, "--",
 	); err != nil {
@@ -78,13 +85,21 @@ func Diff(ctx context.Context, workdir, commit string, patch, log io.Writer) (er
 
 func gitOutput(ctx context.Context, dir string, log io.Writer, args ...string) (string, error) {
 	var output bytes.Buffer
-	if err := runGit(ctx, dir, "", &output, log, args...); err != nil {
+	if err := runGit(ctx, dir, nil, &output, log, args...); err != nil {
 		return "", err
 	}
 	return strings.TrimSuffix(output.String(), "\n"), nil
 }
 
-func runGit(ctx context.Context, dir, index string, stdout, stderr io.Writer, args ...string) error {
+func repositoryEnv(workdir, gitDir string) []string {
+	if gitDir == "" {
+		return nil
+	}
+	return []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workdir}
+}
+
+// runGit ignores the caller's GIT_ variables; env supplies the ones to use.
+func runGit(ctx context.Context, dir string, env []string, stdout, stderr io.Writer, args ...string) error {
 	options := []string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
@@ -108,9 +123,7 @@ func runGit(ctx context.Context, dir, index string, stdout, stderr io.Writer, ar
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_NO_REPLACE_OBJECTS=1",
 	)
-	if index != "" {
-		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
-	}
+	cmd.Env = append(cmd.Env, env...)
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

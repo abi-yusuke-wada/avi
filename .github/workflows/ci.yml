@@ -28,6 +28,8 @@ jobs:
             printf 'Run gofmt on these files:\n%s\n' "$unformatted"
             exit 1
           fi
+      - name: Vet Go code
+        run: go vet ./cmd/... ./internal/...
       - name: Run tests
         run: make test
       - name: Build Avi

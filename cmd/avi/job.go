@@ -96,7 +96,9 @@ func runJob(ctx context.Context, opts options, out string) (result jobResult, jo
 	}
 	checkout := filepath.Join(scratch, "checkout")
 	logger.Printf("checking out %q from %q in %q", opts.commit, opts.repo, checkout)
-	result.Commit, err = gitjob.Checkout(ctx, opts.repo, opts.commit, checkout, runLog)
+	// Keep Avi's Git directory outside the agent's writable checkout.
+	gitDir := filepath.Join(scratch, "git")
+	result.Commit, err = gitjob.Checkout(ctx, opts.repo, opts.commit, checkout, gitDir, runLog)
 	if err != nil {
 		logger.Print(err)
 		return result, err
@@ -112,7 +114,7 @@ func runJob(ctx context.Context, opts options, out string) (result jobResult, jo
 	// Snapshot edits before the test can generate files. Allow a short capture
 	// after cancellation so the patch can include partial edits.
 	patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	err = savePatch(patchCtx, checkout, result.Commit, out, runLog)
+	err = savePatch(patchCtx, checkout, gitDir, result.Commit, out, runLog)
 	cancel()
 	result.DiffSaved = err == nil
 	if err != nil {
@@ -121,10 +123,13 @@ func runJob(ctx context.Context, opts options, out string) (result jobResult, jo
 	}
 
 	if ctx.Err() == nil {
-		logger.Printf("starting test %q", opts.test)
-		testCmd := exec.Command(opts.test[0], opts.test[1:]...)
-		testCmd.Dir = checkout
-		result.Test, err = runPhase(ctx, testCmd, testLog)
+		logger.Printf("starting test %q in the test sandbox", opts.test)
+		testCmd, err := sandboxedTest(checkout, gitDir, opts.test)
+		if err == nil {
+			result.Test, err = runPhase(ctx, testCmd, testLog)
+		} else {
+			result.Test = phaseResult{Status: "failed", Error: err.Error()}
+		}
 		if err != nil {
 			jobErr = errors.Join(jobErr, fmt.Errorf("test: %w", err))
 		}
@@ -166,13 +171,13 @@ func createArtifact(dir, name string) (*os.File, error) {
 	return os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
-func savePatch(ctx context.Context, checkout, commit, out string, output *os.File) error {
+func savePatch(ctx context.Context, checkout, gitDir, commit, out string, output *os.File) error {
 	temp, err := os.CreateTemp(out, ".changes-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp.Name())
-	diffErr := gitjob.Diff(ctx, checkout, commit, temp, output)
+	diffErr := gitjob.Diff(ctx, checkout, gitDir, commit, temp, output)
 	if err := errors.Join(diffErr, temp.Close()); err != nil {
 		return err
 	}

@@ -1,0 +1,252 @@
+package gitjob
+
+import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"runtime"
+	"syscall"
+	"unsafe"
+)
+
+type checkedHostFile struct {
+	file       *os.File
+	info       fs.FileInfo
+	keepBackup bool
+}
+
+// Pin the inode so its number cannot be reused, hash it before touching its
+// public name, and hold a read lease so an editor with a writable descriptor
+// cannot lose subsequent writes to an unlinked inode.
+func pinHostVersion(ctx context.Context, dest string, expected fileVersion, perm fs.FileMode) (*checkedHostFile, error) {
+	const oPath = 0x200000 // Linux O_PATH, not exported by syscall on amd64
+	flags := syscall.O_RDONLY | syscall.O_NONBLOCK
+	if expected.kind == tar.TypeSymlink {
+		flags = oPath
+	}
+	pin, err := os.OpenFile(dest, flags|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+			err = errHostChanged
+		}
+		return nil, err
+	}
+	checked := &checkedHostFile{file: pin}
+	checked.info, err = pin.Stat()
+	if err == nil {
+		var current fileVersion
+		var mode fs.FileMode
+		current, mode, err = hostVersion(ctx, dest)
+		if err == nil && (current != expected || mode != perm) {
+			err = errHostChanged
+		}
+	}
+	if err == nil && checked.info.Mode().IsRegular() {
+		err = readLease(pin)
+		switch {
+		case errors.Is(err, syscall.EAGAIN):
+			err = fmt.Errorf("host file is open for writing: %w", errHostChanged)
+		case err != nil:
+			// Filesystems without leases can still sync. Keep the old
+			// inode at a local recovery path in case a writer still has it.
+			checked.keepBackup, err = true, nil
+		}
+	}
+	if err == nil {
+		err = stillHostVersion(dest, checked.info)
+	}
+	if err != nil {
+		pin.Close()
+		return nil, err
+	}
+	return checked, nil
+}
+
+func readLease(f *os.File) error {
+	// The lease is held only until publication completes. Route short-lived
+	// break notifications to a normally ignored signal instead of SIGIO.
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_SETSIG, uintptr(syscall.SIGWINCH)); e != 0 {
+		return e
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_SETLEASE, syscall.F_RDLCK); e != 0 {
+		return e
+	}
+	return nil
+}
+
+// Rename changes ctime, but preserves the inode, size, mode and mtime.
+func sameMovedFile(checked, current fs.FileInfo) bool {
+	return os.SameFile(checked, current) && checked.Mode() == current.Mode() &&
+		checked.Size() == current.Size() && checked.ModTime().Equal(current.ModTime())
+}
+
+// Open the recovery slot on the same filesystem through the pinned parent.
+// Never remove a nonempty recovery directory; its contents may belong to an
+// editor that saved between our validation and publication.
+func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, stagedDigest [sha256.Size]byte, log io.Writer) error {
+	dir, err := os.MkdirTemp(path.Dir(dest), ".avi-held-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dir)
+	saved := path.Join(dir, "version")
+	recovery := path.Join(visibleDir, path.Base(dir), "version")
+	var exchanged bool
+	var stagedInfo fs.FileInfo
+	if staged != "" {
+		if err := os.Link(staged, saved); err != nil {
+			return err
+		}
+		stagedInfo, err = os.Lstat(saved)
+		if err == nil {
+			err = exchangePaths(saved, dest)
+		}
+		if err == nil {
+			exchanged = true
+		} else {
+			if removeErr := os.Remove(saved); removeErr != nil {
+				return errors.Join(err, removeErr)
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				return errHostChanged
+			}
+			if !errors.Is(err, syscall.ENOSYS) && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, syscall.EINVAL) {
+				return err
+			}
+		}
+	}
+	if !exchanged {
+		// For deletion, or on a filesystem without exchange, capture the
+		// actual entry. A regular slot prevents moving a directory into it.
+		if err := os.WriteFile(saved, nil, 0600); err != nil {
+			return err
+		}
+		if err := os.Rename(dest, saved); err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EISDIR) {
+				err = errHostChanged
+			}
+			return errors.Join(err, os.Remove(saved))
+		}
+	}
+	current, err := os.Lstat(saved)
+	matches := err == nil && sameMovedFile(checked.info, current)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && !matches {
+		err = errHostChanged
+	}
+	if err == nil && !exchanged {
+		if staged != "" {
+			err = os.Link(staged, dest)
+			if errors.Is(err, fs.ErrExist) {
+				err = errHostChanged
+			}
+		} else if _, statErr := os.Lstat(dest); !errors.Is(statErr, fs.ErrNotExist) {
+			err = statErr
+			if err == nil {
+				err = errHostChanged
+			}
+		}
+	}
+	if err != nil {
+		if exchanged {
+			// Swap back without throwing away a second save. If the editor
+			// deleted the destination, keep the deletion and the displaced file.
+			visible, statErr := os.Lstat(dest)
+			if statErr != nil || !sameMovedFile(stagedInfo, visible) {
+				return fmt.Errorf("destination changed again; earlier host file retained at %q after %v", recovery, err)
+			}
+			if undo := exchangePaths(saved, dest); undo != nil {
+				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
+			}
+			if cleanupErr := discardRollback(ctx, saved, stagedInfo, stagedDigest); cleanupErr != nil {
+				return fmt.Errorf("additional editor version retained at %q after %v: %v", recovery, err, cleanupErr)
+			}
+			return err
+		}
+		if undo := os.Link(saved, dest); undo != nil {
+			if !matches || checked.keepBackup || !errors.Is(undo, fs.ErrExist) {
+				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
+			}
+		}
+		return errors.Join(err, os.Remove(saved))
+	}
+	if checked.keepBackup {
+		_, err = fmt.Fprintf(log, "Previous version of %q retained at %q (file leases unavailable).\n", path.Join(visibleDir, path.Base(dest)), recovery)
+		return err
+	}
+	return os.Remove(saved)
+}
+
+// A user might have opened the briefly visible VM file for an in-place save
+// before rollback. Retain its inode if that cannot be ruled out.
+func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, digest [sha256.Size]byte) error {
+	if staged.Mode().IsRegular() {
+		f, err := os.OpenFile(saved, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := readLease(f); err != nil {
+			return err
+		}
+		// A writer may have saved and closed just before we took the lease.
+		// Compare the leased inode itself, and keep the lease through unlink.
+		current, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !sameMovedFile(staged, current) {
+			return errHostChanged
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, snapshotReader{ctx, f}); err != nil {
+			return err
+		}
+		if [sha256.Size]byte(h.Sum(nil)) != digest {
+			return errHostChanged
+		}
+	}
+	current, err := os.Lstat(saved)
+	if err != nil {
+		return err
+	}
+	if !sameMovedFile(staged, current) {
+		return errHostChanged
+	}
+	return os.Remove(saved)
+}
+
+// Go's frozen syscall package lacks Renameat2 on amd64. Both paths here
+// are absolute. Other architectures use the capture + no-replace path.
+func exchangePaths(a, b string) error {
+	var number uintptr
+	switch runtime.GOARCH {
+	case "amd64":
+		number = 316
+	case "arm64":
+		number = 276
+	default:
+		return syscall.ENOSYS
+	}
+	old, err := syscall.BytePtrFromString(a)
+	if err != nil {
+		return err
+	}
+	next, err := syscall.BytePtrFromString(b)
+	if err != nil {
+		return err
+	}
+	const renameExchange = 2
+	if _, _, e := syscall.Syscall6(number, 0, uintptr(unsafe.Pointer(old)), 0, uintptr(unsafe.Pointer(next)), renameExchange, 0); e != 0 {
+		return e
+	}
+	return nil
+}
