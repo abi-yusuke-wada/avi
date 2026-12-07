@@ -25,6 +25,10 @@ type guest struct {
 	flake     string // Explicit selection from the host. Empty detects a root flake per checkout.
 	log       io.Writer
 	published []string
+	// 送信したスナップショットに対する受領を待っている。sent は、そのスナップ
+	// ショットを最後まで送れた場合だけ設定し、受領されたら published にする。
+	awaitingReceipt bool
+	sent            []string
 }
 
 // Worker runs in the guest and opens the dedicated virtio serial port.
@@ -49,16 +53,17 @@ func Worker(ctx context.Context, devicePath string, log io.Writer) error {
 	return nil
 }
 
-func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
+func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) (err error) {
 	root, err := os.MkdirTemp("", "avi-worker-")
 	if err != nil {
 		return err
 	}
 	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log}
-	keepCheckout := false
 	defer func() {
-		if keepCheckout {
-			fmt.Fprintf(log, "verification transport failed; retained guest checkout at %s\n", g.checkout)
+		// 転送が途中で切れるなど異常に終わった場合、ホストに同期していない
+		// 編集が残っている可能性があるので、ロード済みのチェックアウトを残す。
+		if err != nil && g.baseline != "" {
+			fmt.Fprintf(log, "guest session failed; retained guest checkout at %s\n", g.checkout)
 		} else {
 			os.RemoveAll(root)
 		}
@@ -78,6 +83,19 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 	for ctx.Err() == nil {
 		request, err := readFrame(port)
 		if err == io.EOF {
+			// 応答を送り終えたコマンドだけが残っていれば、正常な終了。
+			if commandDone != nil {
+				cancelCommand()
+				_ = port.Close()
+				err := <-commandDone
+				commandDone = nil
+				if err != nil {
+					return err
+				}
+			}
+			if g.awaitingReceipt {
+				return errors.New("host closed the connection before the snapshot receipt")
+			}
 			return nil
 		}
 		if err != nil {
@@ -100,6 +118,19 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 				return err
 			}
 		}
+		if g.awaitingReceipt {
+			// Requests are serialized, so this receipt belongs to exactly the
+			// snapshot just sent. A failed/partial receipt never advances it.
+			g.awaitingReceipt = false
+			if request.Operation != "snapshot-receipt" || request.Size != 0 {
+				return fmt.Errorf("invalid snapshot receipt (operation %q, size %d)", request.Operation, request.Size)
+			}
+			if request.Accepted && g.sent != nil {
+				g.published = g.sent
+			}
+			g.sent = nil
+			continue
+		}
 		// Consume an archive on the frame-reading goroutine. Once it is on
 		// disk the worker may read a cancel frame while the command runs.
 		var archive string
@@ -107,13 +138,11 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 			var localErr error
 			archive, localErr, err = receiveVerifyArchive(port, g.root, request.Size)
 			if err != nil {
-				keepCheckout = g.baseline != ""
 				return fmt.Errorf("read verification upload: %w", errors.Join(err, localErr))
 			}
 			if localErr != nil {
 				err := writeFrame(port, frame{Operation: "verify", ExitCode: -1, Error: localErr.Error()}, nil)
 				if err != nil {
-					keepCheckout = g.baseline != ""
 					return fmt.Errorf("report verification upload failure: %w", err)
 				}
 				continue
@@ -126,7 +155,8 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
 		} else if request.Size != 0 {
 			return fmt.Errorf("unexpected request body for %q", request.Operation)
 		}
-		if request.Operation == "run" || request.Operation == "verify" {
+		// スナップショットも別の goroutine で作って送り、その間に cancel を読む。
+		if request.Operation == "run" || request.Operation == "verify" || request.Operation == "snapshot" {
 			commandCtx, cancel := context.WithCancel(ctx)
 			cancelCommand = cancel
 			commandDone = make(chan error, 1)
@@ -204,22 +234,24 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	if err != nil {
 		response.Error = err.Error()
 	}
+	if request.Operation == "snapshot" && err == nil {
+		// 本文はチャンクで送る。中断されたら、送信中のチャンクの後に中断の印を
+		// 送る。どちらの場合もホストは受領を返し、それを serve が読む。
+		if err := writeHeader(port, response); err != nil {
+			return fmt.Errorf("send guest snapshot response: %w", err)
+		}
+		g.awaitingReceipt = true
+		sourceErr, wireErr := sendChunks(ctx, port, body, response.Size)
+		if wireErr != nil {
+			return fmt.Errorf("send guest snapshot: %w", wireErr)
+		}
+		if sourceErr == nil {
+			g.sent = manifest
+		}
+		return nil
+	}
 	if err := writeFrame(port, response, body); err != nil {
 		return fmt.Errorf("send guest %s response: %w", request.Operation, err)
-	}
-	if request.Operation == "snapshot" && err == nil {
-		// Requests are serialized, so this receipt belongs to exactly the
-		// snapshot just sent. A failed/partial receipt never advances it.
-		receipt, err := readFrame(port)
-		if err != nil {
-			return fmt.Errorf("read snapshot receipt: %w", err)
-		}
-		if receipt.Operation != "snapshot-receipt" || receipt.Size != 0 {
-			return fmt.Errorf("invalid snapshot receipt (operation %q, size %d)", receipt.Operation, receipt.Size)
-		}
-		if receipt.Accepted {
-			g.published = manifest
-		}
 	}
 	return nil
 }

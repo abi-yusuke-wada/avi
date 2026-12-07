@@ -10,14 +10,15 @@ import (
 	"os"
 )
 
-// A verify header declares the total unencoded archive size. Each chunk has a
-// four-byte length; zero aborts the upload, and reaching the total completes
-// it. The next byte in either case begins a normal frame. Keep local errors
-// separate from a broken wire so later tools can still use the connection.
-func sendVerifyChunks(ctx context.Context, w io.Writer, src io.Reader, remaining int64) (sourceErr, wireErr error) {
-	buf := make([]byte, 4+verifyChunkSize)
+// A verify request or snapshot response header declares the total unencoded
+// archive size. Each chunk has a four-byte length; zero aborts the transfer,
+// and reaching the total completes it. The next byte in either case begins a
+// normal frame. Keep local errors separate from a broken wire so later tools
+// can still use the connection.
+func sendChunks(ctx context.Context, w io.Writer, src io.Reader, remaining int64) (sourceErr, wireErr error) {
+	buf := make([]byte, 4+chunkSize)
 	for remaining > 0 {
-		chunk := buf[4 : 4+min(remaining, verifyChunkSize)]
+		chunk := buf[4 : 4+min(remaining, chunkSize)]
 		if sourceErr = ctx.Err(); sourceErr == nil {
 			_, sourceErr = io.ReadFull(src, chunk)
 		}
@@ -33,8 +34,8 @@ func sendVerifyChunks(ctx context.Context, w io.Writer, src io.Reader, remaining
 	return nil, nil
 }
 
-func readVerifyChunks(r io.Reader, dst io.Writer, remaining int64) (localErr, wireErr error) {
-	buf := make([]byte, verifyChunkSize)
+func readChunks(r io.Reader, dst io.Writer, remaining int64) (localErr, wireErr error) {
+	buf := make([]byte, chunkSize)
 	sink := drainingWriter{dst: dst}
 	for remaining > 0 {
 		var n uint32
@@ -42,9 +43,9 @@ func readVerifyChunks(r io.Reader, dst io.Writer, remaining int64) (localErr, wi
 			return sink.err, err
 		}
 		if n == 0 {
-			return errors.Join(sink.err, errors.New("verification upload aborted")), nil
+			return errors.Join(sink.err, errors.New("transfer aborted")), nil
 		}
-		if n > verifyChunkSize || int64(n) > remaining {
+		if n > chunkSize || int64(n) > remaining {
 			return sink.err, fmt.Errorf("invalid verification chunk size %d", n)
 		}
 		if _, err := io.ReadFull(r, buf[:n]); err != nil {
@@ -63,10 +64,10 @@ func receiveVerifyArchive(r io.Reader, dir string, size int64) (path string, loc
 	file, err := os.CreateTemp(dir, "upload-")
 	if err != nil {
 		// Consume the declared chunks so the next host request stays aligned.
-		localErr, wireErr = readVerifyChunks(r, io.Discard, size)
+		localErr, wireErr = readChunks(r, io.Discard, size)
 		return "", errors.Join(err, localErr), wireErr
 	}
-	localErr, wireErr = readVerifyChunks(r, file, size)
+	localErr, wireErr = readChunks(r, file, size)
 	localErr = errors.Join(localErr, file.Close())
 	if localErr != nil || wireErr != nil {
 		return "", errors.Join(localErr, os.Remove(file.Name())), wireErr

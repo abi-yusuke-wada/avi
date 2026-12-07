@@ -172,7 +172,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 					return err
 				}
 				var wireErr error
-				sourceErr, wireErr = sendVerifyChunks(ctx, c.conn, body, request.Size)
+				sourceErr, wireErr = sendChunks(ctx, c.conn, body, request.Size)
 				return wireErr
 			})
 			if err != nil {
@@ -186,27 +186,49 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			}
 			return c.finishRun(ctx, receive)
 		}
-		transfer := func() error {
-			if err := send(); err != nil {
-				return err
-			}
-			return receive()
-		}
-		var err error
 		if closeSnapshot == nil {
-			err = c.withDeadline(ctx, transfer)
-		} else {
-			// 中断されても、猶予の間はスナップショットの応答をフレームの末尾まで
-			// 読み捨てる。読み切れば下の受領で否認し、接続は最後の Patch に残す。
-			// 猶予内に読み切れない場合は、転送の失敗として接続を閉じる。
-			err = c.commandIO(ctx, func() error {
-				return c.conn.SetDeadline(time.Now().Add(commandCancelGrace))
-			}, transfer)
+			return c.withDeadline(ctx, func() error {
+				if err := send(); err != nil {
+					return err
+				}
+				return receive()
+			})
 		}
-		if err != nil || closeSnapshot == nil || response.Error != "" {
+		if err := c.withDeadline(ctx, send); err != nil {
 			return err
 		}
-		sink.err = errors.Join(sink.err, closeSnapshot(), ctx.Err())
+		// スナップショットの本文はチャンクで届く。中断されたらワーカーに cancel を
+		// 送る。ワーカーは送信中のチャンクの後に中断の印を送るので、本文の大きさに
+		// よらず、猶予の間に接続をそろえたまま受信を終えられる。
+		var localErr error
+		err := c.finishRun(ctx, func() error {
+			f, err := readFrame(c.conn)
+			if err != nil {
+				return fmt.Errorf("read guest snapshot response: %w", err)
+			}
+			if f.Operation != request.Operation {
+				return fmt.Errorf("received guest %q response for %q", f.Operation, request.Operation)
+			}
+			if f.Error == "" && (f.Size <= 0 || f.Size > limit) {
+				return fmt.Errorf("guest snapshot size %d is outside 1 to %d bytes", f.Size, limit)
+			}
+			if f.Error != "" && f.Size != 0 {
+				return errors.New("guest snapshot error response has a body")
+			}
+			if f.Size != 0 {
+				var wireErr error
+				localErr, wireErr = readChunks(c.conn, w, f.Size)
+				if wireErr != nil {
+					return fmt.Errorf("read guest snapshot: %w", wireErr)
+				}
+			}
+			response = f
+			return nil
+		})
+		if err != nil || response.Error != "" {
+			return err
+		}
+		sink.err = errors.Join(localErr, closeSnapshot(), ctx.Err())
 		closeSnapshot = nil
 		// The complete response is drained. Give this short receipt its own
 		// deadline so even a canceled caller can decline it and retry later.

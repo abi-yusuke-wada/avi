@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -232,7 +233,7 @@ func TestGuestSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		padded := filepath.Join(t.TempDir(), "padded.tar")
-		if err := os.WriteFile(padded, append(data, make([]byte, 2*verifyChunkSize)...), 0600); err != nil {
+		if err := os.WriteFile(padded, append(data, make([]byte, 2*chunkSize)...), 0600); err != nil {
 			t.Fatal(err)
 		}
 		verifyCtx, cancel := context.WithCancel(ctx)
@@ -315,6 +316,27 @@ func TestGuestSession(t *testing.T) {
 			if found != (mode == "success") {
 				t.Fatalf("%s receipt: ignored file in next snapshot = %v", mode, found)
 			}
+		}
+	})
+	t.Run("cancel a large snapshot transfer", func(t *testing.T) {
+		// 中断したら、残りの本文を待たずに中断の印で受信を終え、接続を保つ。
+		const size = 16 << 20
+		if r, err := client.Run(ctx, fmt.Sprintf("head -c %d /dev/zero > large.bin", size)); err != nil || r.ExitCode != 0 {
+			t.Fatalf("create large file: %#v, %v", r, err)
+		}
+		exportCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		testConn.interruptRead = stop
+		var received countingWriter
+		err := client.Snapshot(exportCtx, testSnapshotSink{Writer: &received})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+			t.Fatalf("canceled snapshot: %v", err)
+		}
+		if received >= size {
+			t.Fatalf("canceled snapshot received %d bytes", received)
+		}
+		if r, err := client.Run(ctx, "rm large.bin"); err != nil || r.ExitCode != 0 {
+			t.Fatalf("remove large file: %#v, %v", r, err)
 		}
 	})
 	t.Run("patch output disk full", func(t *testing.T) {
@@ -400,7 +422,7 @@ func (c *interruptingConn) Read(data []byte) (int, error) {
 }
 
 func (c *interruptingConn) Write(data []byte) (int, error) {
-	if len(data) != 4+verifyChunkSize || c.interrupt == nil {
+	if len(data) != 4+chunkSize || c.interrupt == nil {
 		return c.Conn.Write(data)
 	}
 	n, err := c.Conn.Write(data[:len(data)/2])
@@ -411,6 +433,13 @@ func (c *interruptingConn) Write(data []byte) (int, error) {
 	c.interrupt = nil
 	m, err := c.Conn.Write(data[n:])
 	return n + m, err
+}
+
+type countingWriter int64
+
+func (w *countingWriter) Write(data []byte) (int, error) {
+	*w += countingWriter(len(data))
+	return len(data), nil
 }
 
 type fullDisk struct{}
@@ -430,16 +459,16 @@ func (s testSnapshotSink) Close() error {
 }
 
 func TestVerificationDiskFailureDrainsRemainingChunks(t *testing.T) {
-	content := bytes.Repeat([]byte("x"), 2*verifyChunkSize+7)
+	content := bytes.Repeat([]byte("x"), 2*chunkSize+7)
 	var stream bytes.Buffer
-	sourceErr, wireErr := sendVerifyChunks(context.Background(), &stream, bytes.NewReader(content), int64(len(content)))
+	sourceErr, wireErr := sendChunks(context.Background(), &stream, bytes.NewReader(content), int64(len(content)))
 	if err := errors.Join(sourceErr, wireErr); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeFrame(&stream, frame{Operation: "patch"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	localErr, wireErr := readVerifyChunks(&stream, fullDisk{}, int64(len(content)))
+	localErr, wireErr := readChunks(&stream, fullDisk{}, int64(len(content)))
 	if !errors.Is(localErr, syscall.ENOSPC) || wireErr != nil {
 		t.Fatalf("local error = %v, transport error = %v", localErr, wireErr)
 	}
@@ -479,6 +508,46 @@ func TestWorkerKeepsCheckoutOnBrokenVerifyUpload(t *testing.T) {
 	}
 	if content, err := os.ReadFile(notes[0]); err != nil || string(content) != "edited\n" {
 		t.Fatalf("retained edit = %q, %v", content, err)
+	}
+}
+
+func TestWorkerKeepsCheckoutOnBrokenSnapshotTransfer(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	archive := filepath.Join(t.TempDir(), "empty.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tar.NewWriter(f).Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	var log bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, &log) }()
+	conn := &interruptingConn{Conn: host}
+	client := NewClient(conn)
+	if err := client.Load(ctx, archive, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "echo edited > note"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("edit guest checkout: %#v, %v", r, err)
+	}
+	// スナップショットの応答を読み始めたところで接続が切れる。
+	conn.interruptRead = func() { host.Close() }
+	if err := client.Snapshot(ctx, testSnapshotSink{Writer: io.Discard}); !errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("snapshot over a broken connection: %v", err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("a broken snapshot transfer must fail the guest session")
+	}
+	notes, err := filepath.Glob(filepath.Join(root, "avi-worker-*", "checkout", "note"))
+	if err != nil || len(notes) != 1 || !strings.Contains(log.String(), filepath.Dir(notes[0])) {
+		t.Fatalf("retained checkout = %v, error = %v, log = %s", notes, err, &log)
 	}
 }
 

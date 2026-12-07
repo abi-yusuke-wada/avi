@@ -9,13 +9,13 @@ import (
 )
 
 const (
-	protocolVersion = 3
+	protocolVersion = 4
 	maxHeader       = 256 << 10
 	maxCommand      = 32 << 10
 	maxOutput       = 256 << 10
 	maxArchive      = 2 << 30
 	maxPatch        = 256 << 20
-	verifyChunkSize = 64 << 10
+	chunkSize       = 64 << 10
 )
 
 type frame struct {
