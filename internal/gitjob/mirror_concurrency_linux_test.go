@@ -71,6 +71,10 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 				t.Fatalf("parent moved = %v, pending = %v, base changed = %v, error = %v", moved, pending, f.mirror.base[name] != base, err)
 			}
 			checkMirrorFile(t, f.repo, name, "editor")
+			if action != "add" {
+				// 移動先に残ったホストの版は、VM の変更で失われない。
+				checkMirrorFile(t, filepath.Join(f.repo, "moved"), "file", "base")
+			}
 			if _, err := f.mirror.Resolve(f.ctx, archive, name, true); err != nil {
 				t.Fatal(err)
 			}

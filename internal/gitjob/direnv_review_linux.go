@@ -17,10 +17,54 @@ import (
 type hostReviewPolicy struct {
 	all   bool
 	paths map[string]bool
+	// ポリシーを作るときに読んだホストの direnv 設定と、その版。info が nil
+	// なら、そのファイルはなかった。
+	observed []observedHostFile
+}
+
+type observedHostFile struct {
+	name string
+	info fs.FileInfo
 }
 
 func (p hostReviewPolicy) requires(name string) bool {
 	return p.all || p.paths[name] || RequiresHostReview(name)
+}
+
+var errDirenvChanged = fmt.Errorf("direnv configuration changed: %w", errHostChanged)
+
+// verify は、ポリシーを作ったときに読んだホストの direnv 設定が変わっていない
+// ことを確かめる。変わっていれば、そのポリシーで通常ファイルを公開できない。
+func (p hostReviewPolicy) verify(root *os.File) error {
+	if p.all {
+		return nil
+	}
+	for _, o := range p.observed {
+		info, err := lstatHostFile(root, o.name)
+		if err != nil || (info == nil) != (o.info == nil) || (info != nil && !sameHostVersion(o.info, info)) {
+			return errDirenvChanged
+		}
+	}
+	return nil
+}
+
+// lstatHostFile returns nil when name or one of its directories is absent.
+func lstatHostFile(root *os.File, name string) (fs.FileInfo, error) {
+	parent, err := openSnapshotParent(root, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if parent != root {
+		defer parent.Close()
+	}
+	info, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return info, err
 }
 
 const maxEnvrcSize = 64 << 10
@@ -86,10 +130,11 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 		if len(seen) > 128 || excludedSnapshotPath(name) || excludedFromSession(name, m.excludes) {
 			return hostReviewPolicy{all: true}, nil
 		}
-		hostText, ok := readHostEnvrc(root, name)
+		hostText, info, ok := readHostEnvrc(root, name)
 		if !ok {
 			return hostReviewPolicy{all: true}, nil
 		}
+		p.observed = append(p.observed, observedHostFile{name, info})
 		sources := []string{hostText}
 		// Include proposed scripts: approving an .envrc later must not
 		// silently authorize another file already published in this batch.
@@ -126,13 +171,14 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 
 // An absent optional source is still a protected path if it is created later.
 // Anything we cannot inspect safely (including symlinks) needs full review.
-func readHostEnvrc(root *os.File, name string) (string, bool) {
+// The returned info identifies the version read, or is nil for an absent file.
+func readHostEnvrc(root *os.File, name string) (string, fs.FileInfo, bool) {
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", true
+		return "", nil, true
 	}
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	if parent != root {
 		defer parent.Close()
@@ -140,20 +186,21 @@ func readHostEnvrc(root *os.File, name string) (string, bool) {
 	file := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 	selected, err := os.Lstat(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", true
+		return "", nil, true
 	}
 	if err != nil || !selected.Mode().IsRegular() || selected.Size() > maxEnvrcSize {
-		return "", false
+		return "", nil, false
 	}
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !sameHostVersion(info, selected) {
-		return "", false
+		return "", nil, false
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxEnvrcSize+1))
-	return string(b), err == nil && int64(len(b)) == info.Size() && stillHostVersion(file, info) == nil
+	ok := err == nil && int64(len(b)) == info.Size() && stillHostVersion(file, info) == nil
+	return string(b), selected, ok
 }

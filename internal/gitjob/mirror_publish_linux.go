@@ -86,10 +86,27 @@ func sameMovedFile(checked, current fs.FileInfo) bool {
 		checked.Size() == current.Size() && checked.ModTime().Equal(current.ModTime())
 }
 
+// retainedError は、反映をやめ、ホストの版を退避先に残したことを表す。原因の
+// errHostChanged などを包むので、呼び出し側は競合として保留したうえで、
+// 退避先を利用者に伝えられる。
+type retainedError struct {
+	message string
+	cause   error
+}
+
+func (e *retainedError) Error() string { return e.message }
+func (e *retainedError) Unwrap() error { return e.cause }
+
+func retained(cause error, format string, args ...any) error {
+	return &retainedError{fmt.Sprintf(format, args...), cause}
+}
+
 // Open the recovery slot on the same filesystem through the pinned parent.
 // Never remove a nonempty recovery directory; its contents may belong to an
-// editor that saved between our validation and publication.
-func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, stagedDigest [sha256.Size]byte, log io.Writer) error {
+// editor that saved between our validation and publication. confirm runs after
+// publication; if it fails, the host version is restored in the pinned
+// directory before anything is discarded.
+func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, stagedDigest [sha256.Size]byte, confirm func() error, log io.Writer) error {
 	dir, err := os.MkdirTemp(path.Dir(dest), ".avi-held-")
 	if err != nil {
 		return err
@@ -142,12 +159,14 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 	if err == nil && !matches {
 		err = errHostChanged
 	}
+	linked := false
 	if err == nil && !exchanged {
 		if staged != "" {
 			err = os.Link(staged, dest)
 			if errors.Is(err, fs.ErrExist) {
 				err = errHostChanged
 			}
+			linked = err == nil
 		} else if _, statErr := os.Lstat(dest); !errors.Is(statErr, fs.ErrNotExist) {
 			err = statErr
 			if err == nil {
@@ -155,25 +174,31 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 			}
 		}
 	}
+	// 取り出したホストの版は、公開先の確認が済むまで消さない。
+	if err == nil && confirm != nil {
+		err = confirm()
+	}
 	if err != nil {
-		if exchanged {
+		if exchanged || linked {
 			// Swap back without throwing away a second save. If the editor
 			// deleted the destination, keep the deletion and the displaced file.
 			visible, statErr := os.Lstat(dest)
 			if statErr != nil || !sameMovedFile(stagedInfo, visible) {
-				return fmt.Errorf("destination changed again; earlier host file retained at %q after %v", recovery, err)
+				return retained(err, "destination changed again; earlier host file retained at %q after %v", recovery, err)
 			}
-			if undo := exchangePaths(saved, dest); undo != nil {
-				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
+		}
+		if exchanged {
+			return rollbackExchange(ctx, saved, dest, recovery, stagedInfo, current, stagedDigest, err)
+		}
+		if linked {
+			// 確認に失敗したので、置いた VM 版を外してからホストの版を戻す。
+			if undo := os.Remove(dest); undo != nil {
+				return retained(err, "host file retained at %q after %v; restoring it: %v", recovery, err, undo)
 			}
-			if cleanupErr := discardRollback(ctx, saved, stagedInfo, stagedDigest); cleanupErr != nil {
-				return fmt.Errorf("additional editor version retained at %q after %v: %v", recovery, err, cleanupErr)
-			}
-			return err
 		}
 		if undo := os.Link(saved, dest); undo != nil {
 			if !matches || checked.keepBackup || !errors.Is(undo, fs.ErrExist) {
-				return fmt.Errorf("host file retained at %q after %v; restoring it: %v", recovery, err, undo)
+				return retained(err, "host file retained at %q after %v; restoring it: %v", recovery, err, undo)
 			}
 		}
 		return errors.Join(err, os.Remove(saved))
@@ -183,6 +208,36 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 		return err
 	}
 	return os.Remove(saved)
+}
+
+// rollbackExchange swaps the host version captured in saved back to dest, then
+// decides from the version that swap actually captured. If an editor saved
+// again just before the swap, that save returns to dest and the first host
+// version stays at the recovery path. It returns cause after a clean rollback.
+func rollbackExchange(ctx context.Context, saved, dest, recovery string, staged, first fs.FileInfo, digest [sha256.Size]byte, cause error) error {
+	if undo := exchangePaths(saved, dest); undo != nil {
+		return retained(cause, "host file retained at %q after %v; restoring it: %v", recovery, cause, undo)
+	}
+	captured, err := os.Lstat(saved)
+	if err == nil && !sameMovedFile(staged, captured) {
+		// 交換の直前に、エディターが保存し直していた。その保存を表示パスに戻す。
+		// さらに後の保存があれば、上書きせずに両方を残す。
+		visible, statErr := os.Lstat(dest)
+		if statErr != nil || !sameMovedFile(first, visible) {
+			return retained(cause, "newer editor save retained at %q after %v; the destination changed again", recovery, cause)
+		}
+		if undo := exchangePaths(saved, dest); undo != nil {
+			return retained(cause, "newer editor save retained at %q after %v; restoring it: %v", recovery, cause, undo)
+		}
+		return retained(cause, "newer editor save restored; earlier host file retained at %q after %v", recovery, cause)
+	}
+	if err == nil {
+		err = discardRollback(ctx, saved, staged, digest)
+	}
+	if err != nil {
+		return retained(cause, "additional editor version retained at %q after %v: %v", recovery, cause, err)
+	}
+	return cause
 }
 
 // A user might have opened the briefly visible VM file for an in-place save

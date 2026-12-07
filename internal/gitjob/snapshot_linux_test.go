@@ -79,6 +79,56 @@ func TestSnapshotRetriesFileReplacedByDirectoryDuringCopy(t *testing.T) {
 	}
 }
 
+func TestSnapshotRechecksPathsMissingDuringCopy(t *testing.T) {
+	repo := t.TempDir()
+	if _, err := gitOutput(context.Background(), repo, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, repo, "a/b", "child")
+	writeMirrorFile(t, repo, "c", "later")
+	archive := filepath.Join(t.TempDir(), "snapshot.tar")
+	step := 0
+	ctx := publicationContext{context.Background(), func() {
+		if _, err := os.Stat(archive); err != nil {
+			return
+		}
+		dir, saved := filepath.Join(repo, "a"), filepath.Join(repo, "a.saved")
+		switch step {
+		case 0:
+			// 列挙の後、"a/b" をコピーする間だけ "a" を通常ファイルに置き換える。
+			if err := os.Rename(dir, saved); err != nil {
+				t.Fatal(err)
+			}
+			writeMirrorFile(t, repo, "a", "temporary")
+		case 1:
+			if err := errors.Join(os.Remove(dir), os.Rename(saved, dir)); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			return
+		}
+		step++
+	}}
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if step != 2 {
+		t.Fatalf("the parent was not replaced during the copy (step %d)", step)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := entries["a/b"]; !ok || len(entries) != 2 {
+		t.Fatalf("a file restored during the copy is missing: %v", entries)
+	}
+}
+
 func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 	f := newMirrorFixture(t)
 	f.start()

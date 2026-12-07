@@ -3,6 +3,7 @@ package gitjob
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -52,5 +53,33 @@ func TestMirrorReviewsUninspectableDirenvDependencies(t *testing.T) {
 		f.start()
 		writeMirrorFile(t, f.vm, "data", "change")
 		f.apply("data")
+	}
+}
+
+func TestMirrorRechecksDirenvConfigurationBeforePublishing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".envrc", "# no dependencies\n")
+	f.start()
+	writeMirrorFile(t, f.vm, "settings", "# proposed\n")
+	archive := f.snapshot()
+	changed := false
+	ctx := publicationContext{f.ctx, func() {
+		staged, err := filepath.Glob(filepath.Join(f.repo, ".avi-sync-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed || len(staged) == 0 {
+			return
+		}
+		// ポリシーを作った後、settings を公開する前に .envrc が変わる。
+		changed = true
+		writeMirrorFile(t, f.repo, ".envrc", "source_env ./settings\n")
+	}}
+	pending, err := f.mirror.Apply(ctx, archive)
+	if !changed || err != nil || !slices.Equal(pending, []string{"settings"}) {
+		t.Fatalf("changed = %v, pending = %v, error = %v", changed, pending, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "settings")); !os.IsNotExist(err) {
+		t.Fatalf("unreviewed direnv dependency appeared on host: %v", err)
 	}
 }

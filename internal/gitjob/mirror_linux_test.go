@@ -272,6 +272,99 @@ func TestMirrorConvergedDirectoryReplacement(t *testing.T) {
 	checkMirrorFile(t, f.repo, "b", "replacement")
 }
 
+func TestMirrorConvergedFileToDirectoryReplacement(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "old")
+	f.start()
+	for _, dir := range []string{f.repo, f.vm} {
+		if err := os.Remove(filepath.Join(dir, "a")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, dir, "a/b", "same")
+	}
+	f.apply()
+	f.apply()
+	checkMirrorFile(t, f.repo, "a/b", "same")
+}
+
+func TestMirrorHoldsPathsUnderNewGitlink(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/previous", "shared")
+	f.start()
+	// セッションの開始後に、ホストで module を Gitlink としてステージする。
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	writeMirrorFile(t, f.vm, "module/previous", "VM")
+	writeMirrorFile(t, f.vm, "z.txt", "later")
+	f.apply("module/previous")
+	checkMirrorFile(t, f.repo, "module/previous", "shared")
+	checkMirrorFile(t, f.repo, "z.txt", "later")
+}
+
+func TestMirrorKeepsPublishedHostVersionInVerification(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "cache.txt", "shared")
+	f.start()
+	// 公開済みの未追跡ファイルが、後からホストで無視対象になる。
+	writeMirrorFile(t, f.repo, ".gitignore", "cache.txt\n")
+	writeMirrorFile(t, f.repo, "cache.txt", "host")
+	writeMirrorFile(t, f.vm, "cache.txt", "VM")
+	archive := f.apply("cache.txt")
+	if _, err := f.mirror.Resolve(f.ctx, archive, "cache.txt", true); err != nil {
+		t.Fatal(err)
+	}
+	verified := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries["cache.txt"].version.digest != sha256.Sum256([]byte("host")) {
+		t.Fatalf("verification omits the kept host version: %v", entries)
+	}
+}
+
+func requireExchange(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, "a", "a")
+	writeMirrorFile(t, dir, "b", "b")
+	if err := exchangePaths(filepath.Join(dir, "a"), filepath.Join(dir, "b")); err != nil {
+		t.Skipf("file exchange unavailable: %v", err)
+	}
+}
+
+func TestRollbackRestoresNewerEditorSave(t *testing.T) {
+	requireExchange(t)
+	dir := t.TempDir()
+	// 最初の交換で取り出したホストの版 "save one" と、その後の確認を過ぎてから
+	// 表示パスに保存された "save two"。VM 版は表示パスから外れている。
+	writeMirrorFile(t, dir, "held/version", "save one")
+	writeMirrorFile(t, dir, "work", "save two")
+	writeMirrorFile(t, dir, "staged", "VM")
+	saved, dest := filepath.Join(dir, "held", "version"), filepath.Join(dir, "work")
+	staged, err := os.Lstat(filepath.Join(dir, "staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.Lstat(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rollbackExchange(context.Background(), saved, dest, saved, staged, first, sha256.Sum256([]byte("VM")), errHostChanged)
+	if !errors.Is(err, errHostChanged) || !strings.Contains(err.Error(), "retained at") {
+		t.Fatalf("rollback: %v", err)
+	}
+	checkMirrorFile(t, dir, "work", "save two")
+	checkMirrorFile(t, dir, "held/version", "save one")
+}
+
 func TestMirrorDeletionUnderSymlinkStillConflicts(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "b/d/c", "old")
@@ -357,7 +450,7 @@ func TestPublishPreservesSaveAfterFinalCheck(t *testing.T) {
 			if err := os.Rename(filepath.Join(dir, "editor"), dest); err != nil {
 				t.Fatal(err)
 			}
-			if err := publishExisting(context.Background(), dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard); !errors.Is(err, errHostChanged) {
+			if err := publishExisting(context.Background(), dest, dir, checked, staged, sha256.Sum256([]byte("VM")), nil, io.Discard); !errors.Is(err, errHostChanged) {
 				t.Fatalf("expected conflict, got %v", err)
 			}
 			checkMirrorFile(t, dir, "work", "after check")
@@ -385,9 +478,10 @@ func TestPublishRetainsBothConcurrentSaves(t *testing.T) {
 				staged = filepath.Join(f.scratch, "staged")
 				writeMirrorFile(t, f.scratch, "staged", "VM")
 			}
-			err := publishExisting(ctx, dest, dir, checked, staged, sha256.Sum256([]byte("VM")), io.Discard)
+			err := publishExisting(ctx, dest, dir, checked, staged, sha256.Sum256([]byte("VM")), nil, io.Discard)
 			held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
-			if err == nil || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+			// 退避先を伝えつつ、競合として保留できるように errHostChanged を包む。
+			if !errors.Is(err, errHostChanged) || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
 				t.Fatalf("expected retained save and its recovery path: %v, files %v, glob error %v", err, held, globErr)
 			}
 			checkMirrorFile(t, filepath.Dir(held[0]), "version", "save one")
@@ -418,7 +512,7 @@ func TestPublishKeepsConcurrentRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), io.Discard); err != nil {
+	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), nil, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {

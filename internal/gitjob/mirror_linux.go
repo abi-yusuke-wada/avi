@@ -270,7 +270,10 @@ func (m *Mirror) record(name string, version fileVersion, published bool) {
 	}
 }
 
-func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepHost bool) ([]string, error) {
+func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepHost bool) (_ []string, err error) {
+	// 競合として保留したうえで、退避先に残したホストの版を利用者に伝える。
+	var retained []error
+	defer func() { err = errors.Join(err, errors.Join(retained...)) }()
 	contents, err := os.Open(archive)
 	if err != nil {
 		return m.conflicts(), err
@@ -297,15 +300,16 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			return m.conflicts(), fmt.Errorf("%q changed since the conflict was reported; review it again", resolving)
 		}
 		if !keepHost {
-			if err := m.applyFile(ctx, root, resolving, host, guest, contents); err != nil {
+			if err := m.applyFile(ctx, root, resolving, host, guest, contents, false); err != nil {
 				return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
 			}
 		}
 		shared := guest.version.kind != 0
 		if keepHost {
 			// Keeping a private, ignored host file must never publish it
-			// to a later verification checkout.
-			shared = m.published[resolving] && host.kind != 0 && host.kind != '!'
+			// to a later verification checkout. 公開済みのファイルは、後から
+			// 無視対象になって自動反映できなくなっても、実在する限り検証に含める。
+			shared = m.published[resolving] && hostEntryExists(root, resolving)
 		}
 		m.record(resolving, guest.version, shared)
 		return m.conflicts(), nil
@@ -354,7 +358,20 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			}
 			continue
 		}
-		err := m.applyFile(ctx, root, name, m.base[name], e, contents)
+		err := m.applyFile(ctx, root, name, m.base[name], e, contents, true)
+		if errors.Is(err, errDirenvChanged) {
+			// ポリシーを作った後に、ホストの direnv 設定が変わった。このパスは
+			// 保留し、残りのパスは作り直したポリシーで判定する。
+			review, reviewErr := m.direnvReview(ctx, root, contents, want)
+			if reviewErr != nil {
+				return m.conflicts(), reviewErr
+			}
+			m.review = review
+		}
+		var kept *retainedError
+		if errors.As(err, &kept) {
+			retained = append(retained, fmt.Errorf("reflect VM change to %q: %w", name, kept))
+		}
 		if errors.Is(err, errHostChanged) {
 			host, err := m.observeHost(ctx, root, name)
 			if err != nil {
@@ -545,7 +562,65 @@ func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return false, nil
 	}
+	// Git は Gitlink の配下のパスを判定できない。セッション中にホストで
+	// ステージされた Gitlink の配下だけを、反映できないパスとして保留する。
+	if under, gitlinkErr := m.underGitlink(ctx, name); gitlinkErr != nil {
+		return false, errors.Join(err, gitlinkErr)
+	} else if under {
+		return false, fmt.Errorf("path is inside a submodule: %w", errHostChanged)
+	}
 	return false, err
+}
+
+// underGitlink reports whether an ancestor of name is a gitlink in the
+// current index.
+func (m *Mirror) underGitlink(ctx context.Context, name string) (bool, error) {
+	args := []string{"ls-files", "--stage", "-z", "--"}
+	dirs := make(map[string]bool)
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		args = append(args, ":(literal,top)"+dir)
+		dirs[dir] = true
+	}
+	if len(dirs) == 0 {
+		return false, nil
+	}
+	list, err := gitOutput(ctx, m.root, m.log, args...)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range strings.Split(list, "\x00") {
+		metadata, entryName, ok := strings.Cut(entry, "\t")
+		if ok && strings.HasPrefix(metadata, "160000 ") && dirs[entryName] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// hostEntryExists reports whether a regular file or symlink is at name,
+// regardless of ignore rules, without entering a nested checkout.
+func hostEntryExists(root *os.File, name string) bool {
+	parent, err := mirrorParent(root, name, false)
+	if err != nil {
+		return false
+	}
+	if parent != root {
+		defer parent.Close()
+	}
+	info, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
+	return err == nil && (info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0)
+}
+
+// plainDirectory reports whether name in parent is a directory that is not a
+// nested checkout. It does not follow a symlink.
+func plainDirectory(parent *os.File, name string) bool {
+	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	defer dir.Close()
+	return checkCheckoutBoundary(dir) == nil
 }
 
 // eligibleParent checks the host's ignore and directory boundaries before
@@ -571,7 +646,9 @@ func (m *Mirror) eligibleParent(ctx context.Context, root *os.File, name string)
 	return parent, nil
 }
 
-func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base fileVersion, want mirrorEntry, contents *os.File) error {
+// checkDirenv は、ホストの direnv 設定がポリシーを作ったときのままであることを
+// 公開の直前に確かめる。利用者が選んだ版を反映するときは false にする。
+func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base fileVersion, want mirrorEntry, contents *os.File, checkDirenv bool) error {
 	parent, err := m.eligibleParent(ctx, root, name)
 	if errors.Is(err, errRegularAncestor) && want.version.kind == 0 {
 		return nil
@@ -588,6 +665,11 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	if parent != nil {
 		dest = fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 		current, perm, err = hostVersion(ctx, dest)
+		if errors.Is(err, errHostChanged) && want.version.kind == 0 && plainDirectory(parent, path.Base(name)) {
+			// 削除するファイルの位置に、通常のディレクトリがある。ファイルはすでに
+			// ないので、ディレクトリとその内容には触れずに削除を反映済みにする。
+			current, err = fileVersion{}, nil
+		}
 		if err != nil {
 			return err
 		}
@@ -637,6 +719,11 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if checkDirenv {
+		if err := m.review.verify(root); err != nil {
+			return err
+		}
+	}
 	if base.kind == 0 {
 		if err := os.Link(staged, dest); err != nil {
 			if errors.Is(err, fs.ErrExist) {
@@ -644,7 +731,10 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 			}
 			return err
 		}
-	} else if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, want.version.digest, m.log); err != nil {
+	} else if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, want.version.digest, func() error {
+		// 親ディレクトリが移動していたら、取り出したホストの版を移動先で戻す。
+		return checkMirrorParent(root, name, parent)
+	}, m.log); err != nil {
 		return err
 	}
 	// Publication used the pinned descriptor. If an editor moved its directory,

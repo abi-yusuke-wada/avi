@@ -102,6 +102,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	}()
 	included = names[:0]
 	archived := make(map[string]bool, len(names))
+	var absent []string
 	for _, name := range names {
 		written, err := archiveFile(ctx, writer, root, name)
 		if omitNested && errors.Is(err, errNestedCheckout) {
@@ -111,6 +112,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 			return nil, fmt.Errorf("snapshot %q: %w", name, err)
 		}
 		if !written {
+			absent = append(absent, name)
 			continue
 		}
 		// コピー中にファイルとディレクトリが入れ替わると、各パスの検査が通っても
@@ -124,7 +126,45 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		archived[name] = true
 		included = append(included, name)
 	}
+	// 書き込まなかったパスは、受け取る側で削除として扱われる。列挙の後に親が
+	// 一時的に置き換わっていた場合に備えて最後にもう一度確かめ、その間に
+	// 現れていれば列挙からやり直す。なお無ければ、これまでどおり削除とする。
+	for _, name := range absent {
+		present, err := snapshotEntryPresent(root, name)
+		if err != nil {
+			return nil, fmt.Errorf("recheck snapshot %q: %w", name, err)
+		}
+		if present {
+			return nil, fmt.Errorf("snapshot %q appeared during the copy: %w", name, errHostChanged)
+		}
+	}
 	return included, ctx.Err()
+}
+
+// snapshotEntryPresent reports whether archiveFile would now find a file or
+// symlink to write. A new nested checkout also counts as a change.
+func snapshotEntryPresent(root *os.File, name string) (bool, error) {
+	parent, err := openSnapshotParent(root, name)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if errors.Is(err, errNestedCheckout) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if parent != root {
+		defer parent.Close()
+	}
+	info, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !info.IsDir(), nil
 }
 
 // A session's scratch and artifact directories may be inside the worktree.
