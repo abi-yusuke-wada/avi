@@ -38,6 +38,47 @@ func TestArchiveSnapshotEntryRetriesEntryRemovedAfterLstat(t *testing.T) {
 	}
 }
 
+func TestSnapshotRetriesFileReplacedByDirectoryDuringCopy(t *testing.T) {
+	repo := t.TempDir()
+	if _, err := gitOutput(context.Background(), repo, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, repo, "a", "file")
+	archive := filepath.Join(t.TempDir(), "snapshot.tar")
+	replaced := false
+	ctx := publicationContext{context.Background(), func() {
+		// "a" の本文を書き終えた後、"a/b" をコピーする前にディレクトリへ置き換える。
+		info, err := os.Stat(archive)
+		if replaced || err != nil || info.Size() <= 512 {
+			return
+		}
+		replaced = true
+		if err := os.Remove(filepath.Join(repo, "a")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, repo, "a/b", "child")
+	}}
+	// 前回の公開に "a" と "a/b" の両方があると、両方がコピーの候補になる。
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, []string{"a", "a/b"}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if !replaced {
+		t.Fatal("the file was not replaced during the snapshot")
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries["a/b"].version.kind != tar.TypeReg {
+		t.Fatalf("snapshot after replacement contains unexpected files: %v", entries)
+	}
+}
+
 func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 	f := newMirrorFixture(t)
 	f.start()

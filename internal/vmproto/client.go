@@ -186,12 +186,23 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			}
 			return c.finishRun(ctx, receive)
 		}
-		err := c.withDeadline(ctx, func() error {
+		transfer := func() error {
 			if err := send(); err != nil {
 				return err
 			}
 			return receive()
-		})
+		}
+		var err error
+		if closeSnapshot == nil {
+			err = c.withDeadline(ctx, transfer)
+		} else {
+			// 中断されても、猶予の間はスナップショットの応答をフレームの末尾まで
+			// 読み捨てる。読み切れば下の受領で否認し、接続は最後の Patch に残す。
+			// 猶予内に読み切れない場合は、転送の失敗として接続を閉じる。
+			err = c.commandIO(ctx, func() error {
+				return c.conn.SetDeadline(time.Now().Add(commandCancelGrace))
+			}, transfer)
+		}
 		if err != nil || closeSnapshot == nil || response.Error != "" {
 			return err
 		}

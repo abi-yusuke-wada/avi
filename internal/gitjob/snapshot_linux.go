@@ -101,6 +101,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		}
 	}()
 	included = names[:0]
+	archived := make(map[string]bool, len(names))
 	for _, name := range names {
 		written, err := archiveFile(ctx, writer, root, name)
 		if omitNested && errors.Is(err, errNestedCheckout) {
@@ -109,9 +110,19 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		if err != nil {
 			return nil, fmt.Errorf("snapshot %q: %w", name, err)
 		}
-		if written {
-			included = append(included, name)
+		if !written {
+			continue
 		}
+		// コピー中にファイルとディレクトリが入れ替わると、各パスの検査が通っても
+		// 親と子を両方書き込むことがある。readMirrorArchive はこのアーカイブを
+		// 拒否するので、作業ツリーを列挙し直す。名前は整列済みで、親が先に来る。
+		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+			if archived[dir] {
+				return nil, fmt.Errorf("snapshot %q under archived file %q: %w", name, dir, errHostChanged)
+			}
+		}
+		archived[name] = true
+		included = append(included, name)
 	}
 	return included, ctx.Err()
 }

@@ -152,8 +152,8 @@ func TestGuestSession(t *testing.T) {
 		}
 		guest.Close()
 	}()
-	uploadConn := &interruptUploadConn{Conn: host}
-	client := NewClient(uploadConn)
+	testConn := &interruptingConn{Conn: host}
+	client := NewClient(testConn)
 	if err := client.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -174,12 +174,14 @@ func TestGuestSession(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, marker string
-		start        func(context.Context) (Result, error)
+		// シェルはリダイレクト先を作ってから本文を書くため、本文まで待つ。
+		content string
+		start   func(context.Context) (Result, error)
 	}{
-		{"run", "checkout/command-started", func(ctx context.Context) (Result, error) {
+		{"run", "checkout/command-started", "partial\n", func(ctx context.Context) (Result, error) {
 			return client.Run(ctx, "echo partial > command-started && exec sleep 60")
 		}},
-		{"verify", "verify-*/checkout/verify-started", func(ctx context.Context) (Result, error) {
+		{"verify", "verify-*/checkout/verify-started", "", func(ctx context.Context) (Result, error) {
 			return client.Verify(ctx, snapshot, "touch verify-started && exec sleep 60")
 		}},
 	} {
@@ -199,7 +201,9 @@ func TestGuestSession(t *testing.T) {
 					t.Fatal(err)
 				}
 				if len(matches) != 0 {
-					break
+					if data, err := os.ReadFile(matches[0]); err == nil && string(data) == tc.content {
+						break
+					}
 				}
 				select {
 				case err := <-runDone:
@@ -233,11 +237,11 @@ func TestGuestSession(t *testing.T) {
 		}
 		verifyCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		uploadConn.interrupt = cancel
+		testConn.interrupt = cancel
 		if _, err := client.Verify(verifyCtx, padded, "true"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
 			t.Fatalf("verify interrupted during upload: %v", err)
 		}
-		if uploadConn.interrupt != nil {
+		if testConn.interrupt != nil {
 			t.Fatal("expected cancellation in a partially written verify chunk")
 		}
 	})
@@ -264,7 +268,7 @@ func TestGuestSession(t *testing.T) {
 	})
 
 	t.Run("snapshot manifest requires successful receipt", func(t *testing.T) {
-		for _, mode := range []string{"write", "close", "cancel", "success"} {
+		for _, mode := range []string{"write", "close", "cancel", "transfer", "success"} {
 			name := "receipt-" + mode
 			if r, err := client.Run(ctx, "touch "+name); err != nil || r.ExitCode != 0 {
 				t.Fatalf("create new file: %#v, %v", r, err)
@@ -281,6 +285,10 @@ func TestGuestSession(t *testing.T) {
 			if mode == "cancel" {
 				wantErr = context.Canceled
 			}
+			if mode == "transfer" {
+				// 応答フレームの途中で中断しても、接続は残り受領は否認される。
+				testConn.interruptRead, wantErr = stop, context.Canceled
+			}
 			closed := 0
 			dest.close = func() error {
 				closed++
@@ -296,6 +304,9 @@ func TestGuestSession(t *testing.T) {
 			stop()
 			if !errors.Is(err, wantErr) || errors.Is(err, ErrConnectionBroken) || closed != 1 {
 				t.Fatalf("%s receipt: %v, closed %d", mode, err, closed)
+			}
+			if testConn.interruptRead != nil {
+				t.Fatalf("%s receipt: the snapshot response was not interrupted", mode)
 			}
 			if r, err := client.Run(ctx, "echo "+name+" >> .gitignore"); err != nil || r.ExitCode != 0 {
 				t.Fatalf("ignore new file: %#v, %v", r, err)
@@ -371,13 +382,24 @@ func TestGuestSession(t *testing.T) {
 	})
 }
 
-// Interrupt one verify upload after the worker has received part of a chunk.
-type interruptUploadConn struct {
+// 検証のアップロードは、ワーカーがチャンクの一部を受け取った後に1回中断する。
+// 応答の受信は、フレームの一部を読んだ後に1回中断する。
+type interruptingConn struct {
 	net.Conn
-	interrupt context.CancelFunc
+	interrupt     context.CancelFunc
+	interruptRead context.CancelFunc
 }
 
-func (c *interruptUploadConn) Write(data []byte) (int, error) {
+func (c *interruptingConn) Read(data []byte) (int, error) {
+	n, err := c.Conn.Read(data)
+	if n > 0 && c.interruptRead != nil {
+		c.interruptRead()
+		c.interruptRead = nil
+	}
+	return n, err
+}
+
+func (c *interruptingConn) Write(data []byte) (int, error) {
 	if len(data) != 4+verifyChunkSize || c.interrupt == nil {
 		return c.Conn.Write(data)
 	}
