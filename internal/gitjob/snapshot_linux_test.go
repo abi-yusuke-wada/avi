@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-func TestArchiveSnapshotEntryRetriesEntryRemovedAfterLstat(t *testing.T) {
+func TestArchiveSnapshotEntryReportsRemovedEntryAsHostChange(t *testing.T) {
 	for _, symlink := range []bool{false, true} {
 		dir := t.TempDir()
 		source := filepath.Join(dir, "selected")

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mirrorFixture struct {
@@ -887,6 +888,10 @@ func TestMirrorRechecksIgnoreBeforePublishing(t *testing.T) {
 		t.Fatalf("ignored = %v, pending = %v, error = %v", ignored, pending, err)
 	}
 	checkMirrorFile(t, f.repo, "cache.txt", "shared")
+	// VM の版を選んでも反映できないので、実行できる解決方法を案内する。
+	if description := f.mirror.DescribeConflict("cache.txt"); !strings.Contains(description, "keep the host version") {
+		t.Fatalf("conflict description lacks a usable resolution: %s", description)
+	}
 	if _, err := f.mirror.Resolve(f.ctx, archive, "cache.txt", true); err != nil {
 		t.Fatal(err)
 	}
@@ -989,5 +994,178 @@ func TestSnapshotWorktreeRechecksNewGitlink(t *testing.T) {
 	}
 	if _, ok := entries["module/file"]; ok {
 		t.Fatalf("verification snapshot includes a path inside a new submodule: %v", entries)
+	}
+}
+
+// 共有したファイルの有無を権限のために確かめられなければ、ないものとして扱わず
+// エラーにする。パッチから黙って抜けると、VM の編集を回収できなくなる。
+func TestWorktreeEntryReportsUnreadableParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, "locked/note", "shared")
+	locked := filepath.Join(dir, "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if present, err := worktreeEntry(root, "locked/note"); err == nil {
+		t.Fatalf("unreadable shared file reported as present = %v without an error", present)
+	}
+	if present, err := worktreeEntry(root, "missing/note"); err != nil || present {
+		t.Fatalf("missing file: present = %v, error = %v", present, err)
+	}
+}
+
+// 検証用のスナップショットを作っている間に、親ディレクトリが入れ子のチェック
+// アウトになったら、その中のファイルは VM に送らない。
+func TestSnapshotWorktreeRechecksNestedCheckout(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/note", "shared\n")
+	writeMirrorFile(t, f.repo, "z", "z\n")
+	f.start()
+	archive := filepath.Join(f.scratch, "verify.tar")
+	created := false
+	ctx := publicationContext{f.ctx, func() {
+		// module/note を書き終え、z をコピーしているところで入れ子のチェックアウトにする。
+		if info, err := os.Stat(archive); !created && err == nil && info.Size() >= 1024 {
+			created = true
+			if _, err := gitOutput(f.ctx, filepath.Join(f.repo, "module"), io.Discard, "init", "--quiet", "--template="); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}}
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !created {
+		t.Fatalf("created = %v, error = %v", created, err)
+	}
+	entries := readVerificationArchive(t, f, archive)
+	if _, ok := entries["module/note"]; ok {
+		t.Fatalf("verification snapshot includes a file in a new nested checkout: %v", entries)
+	}
+	if _, ok := entries["z"]; !ok {
+		t.Fatalf("verification snapshot lost an ordinary file: %v", entries)
+	}
+}
+
+// 検証用のスナップショットは、コピーし終えたファイルがその後に保存し直されたら、
+// 作り直して新しい版を入れる。
+func TestSnapshotWorktreeRecopiesFileSavedAfterCopy(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "a=0")
+	writeMirrorFile(t, f.repo, "z", "z=0")
+	f.start()
+	archive := filepath.Join(f.scratch, "verify.tar")
+	saved := false
+	ctx := publicationContext{f.ctx, func() {
+		// a を書き終え、z をコピーしているところで a を保存し直す。
+		if info, err := os.Stat(archive); !saved && err == nil && info.Size() >= 1024 {
+			saved = true
+			writeMirrorFile(t, f.repo, "a", "a=1")
+		}
+	}}
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !saved {
+		t.Fatalf("saved = %v, error = %v", saved, err)
+	}
+	if got := readVerificationArchive(t, f, archive)["a"]; got.version.digest != sha256.Sum256([]byte("a=1")) {
+		t.Fatalf("verification snapshot kept an earlier save of a")
+	}
+}
+
+func readVerificationArchive(t *testing.T, f *mirrorFixture, archive string) map[string]mirrorEntry {
+	t.Helper()
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+// リースを取った後に、エディターが旧ファイルを書き込み用に開こうとすると、その
+// open はリースが外れるまで待つ。公開の後も、その保存を退避先から取り出せる。
+func TestPublishKeepsHostVersionForWaitingWriter(t *testing.T) {
+	dir := t.TempDir()
+	requireLease(t, dir)
+	dest := filepath.Join(dir, "work")
+	writeMirrorFile(t, dir, "work", "before")
+	checked := checkedPublishFile(t, dest)
+	writeMirrorFile(t, dir, "staged", "VM")
+	opened := make(chan *os.File, 1)
+	go func() {
+		f, err := os.OpenFile(dest, os.O_WRONLY, 0)
+		if err != nil {
+			f = nil
+		}
+		opened <- f
+	}()
+	for deadline := time.Now().Add(5 * time.Second); !leaseBreakPending(checked.file); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the editor's open did not wait for the lease")
+		}
+	}
+	err := publishExisting(context.Background(), dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), nil, io.Discard)
+	held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
+	var notice *publishedNotice
+	if !errors.As(err, &notice) || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+		t.Fatalf("publish: %v, kept %v (%v)", err, held, globErr)
+	}
+	checkMirrorFile(t, dir, "work", "VM")
+	// リースを外すと、待っていたエディターの open が続き、旧ファイルに保存する。
+	checked.file.Close()
+	writer := <-opened
+	if writer == nil {
+		t.Fatal("the editor could not open the file")
+	}
+	if _, err := writer.WriteString("editor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkMirrorFile(t, filepath.Dir(held[0]), "version", "editor")
+}
+
+// 相対パスの作業ディレクトリでも、チェックアウトと差分の作成が働く。
+func TestCheckoutAcceptsRelativeDirectories(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	writeMirrorFile(t, source, "file", "base\n")
+	for _, args := range [][]string{
+		{"init", "--quiet", "--template="},
+		{"add", "file"},
+		{"-c", "user.name=Avi test", "-c", "user.email=avi@example.test", "commit", "--quiet", "-m", "base"},
+	} {
+		if _, err := gitOutput(ctx, source, io.Discard, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(wd) })
+	var log strings.Builder
+	commit, err := Checkout(ctx, source, "HEAD", "checkout", "checkout.git", &log)
+	if err != nil {
+		t.Fatalf("checkout with relative directories: %v\n%s", err, log.String())
+	}
+	writeMirrorFile(t, filepath.Join(root, "checkout"), "file", "edited\n")
+	var patch strings.Builder
+	if err := Diff(ctx, "checkout", "checkout.git", commit, &patch, &log); err != nil || !strings.Contains(patch.String(), "+edited") {
+		t.Fatalf("diff with relative directories: %v\n%s\n%s", err, patch.String(), log.String())
 	}
 }

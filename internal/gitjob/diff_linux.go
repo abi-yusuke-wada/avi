@@ -3,12 +3,14 @@ package gitjob
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 )
 
 // DiffKeeping は Diff と同じだが、keep のうち作業ツリーに今もあるファイルを、
@@ -33,7 +35,15 @@ func forceAdd(ctx context.Context, workdir, tempDir string, env, names []string,
 	defer root.Close()
 	var list bytes.Buffer
 	for _, name := range names {
-		if excludedSnapshotPath(name) || checkSnapshotPath(name) != nil || !worktreeEntry(root, name) {
+		if excludedSnapshotPath(name) || checkSnapshotPath(name) != nil {
+			continue
+		}
+		// 有無を判定できないファイルを黙って外すと、VM の編集がパッチから抜ける。
+		present, err := worktreeEntry(root, name)
+		if err != nil {
+			return fmt.Errorf("check shared file %q: %w", name, err)
+		}
+		if !present {
 			continue
 		}
 		list.WriteString(name)
@@ -52,15 +62,25 @@ func forceAdd(ctx context.Context, workdir, tempDir string, env, names []string,
 }
 
 // worktreeEntry reports whether name is a regular file or symlink reached
-// without following symlinked directories or entering a nested checkout.
-func worktreeEntry(root *os.File, name string) bool {
+// without following symlinked directories or entering a nested checkout. A
+// missing entry is not an error; a permission error is.
+func worktreeEntry(root *os.File, name string) (bool, error) {
 	parent, err := openSnapshotParent(root, name)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, errNestedCheckout) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	if parent != root {
 		defer parent.Close()
 	}
 	info, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
-	return err == nil && (info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0, nil
 }

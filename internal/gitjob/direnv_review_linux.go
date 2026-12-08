@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type hostReviewPolicy struct {
@@ -23,8 +24,10 @@ type hostReviewPolicy struct {
 	// なら、そのファイルはなかった。作業ツリーの外のファイルや、入れ子の
 	// チェックアウトの中のファイルは、絶対パスで持つ。
 	observed []observedHostFile
-	// ポリシーを作るときに見つけた、作業ツリー内の .envrc の一覧。
+	// ポリシーを作るときに見つけた、作業ツリー内の .envrc の一覧（名前順）と、
+	// その後の増減を調べるための走査の記録。
 	listed []string
+	scan   *envrcScan
 }
 
 type observedHostFile struct {
@@ -41,28 +44,37 @@ func (p hostReviewPolicy) requires(name string) bool {
 
 var errDirenvChanged = fmt.Errorf("direnv configuration changed: %w", errHostChanged)
 
-// verifyDirenv は、ポリシーを作ったときに読んだホストの direnv 設定が変わって
-// いないことを確かめる。変わっていれば、そのポリシーで通常ファイルを公開できない。
-// listing が true なら、.envrc の一覧も取り直し、ホストで .envrc が増えたり
-// 減ったりしていないことも確かめる。一覧の取得は、無視された大きな作業ツリー
-// では 1 回 0.1 秒ほどかかるが、新しい .envrc が公開するファイルを読み込む
-// 可能性を、ほかの方法では排除できない。時間のかかる一覧を先に取り、版の照合を
-// 公開の直前に置く。
-func (m *Mirror) verifyDirenv(ctx context.Context, root *os.File, listing bool) error {
+// verifyEnvrcSet は、ポリシーを作った後に、ホストで .envrc が増えていないことを
+// 確かめる。新しい .envrc が公開するファイルを読み込む可能性は、ほかの方法では
+// 排除できない。作業ツリー全体をたどり直すと大きな作業ツリーでは遅いので、
+// 変わったディレクトリだけを読み直す（envrcScan）。
+func (m *Mirror) verifyEnvrcSet(ctx context.Context) error {
 	p := m.review
-	if p.all {
+	if p.all || p.scan == nil {
 		return nil
 	}
-	if listing {
-		listed, err := m.envrcFiles(ctx)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(listed, p.listed) {
+	if err := m.refreshEnvrcScan(ctx, p.scan); err != nil {
+		return err
+	}
+	if len(p.scan.unreadable) != 0 {
+		return errDirenvChanged
+	}
+	for name := range p.scan.names {
+		if _, found := slices.BinarySearch(p.listed, name); !found {
 			return errDirenvChanged
 		}
 	}
-	for _, o := range p.observed {
+	return nil
+}
+
+// verifyDirenvVersions は、ポリシーを作ったときに読んだホストの direnv 設定が
+// 変わっていないことを確かめる。変わっていれば、そのポリシーで通常ファイルを
+// 公開できない。軽い確認なので、公開の直前に行う。
+func (m *Mirror) verifyDirenvVersions(root *os.File) error {
+	if m.review.all {
+		return nil
+	}
+	for _, o := range m.review.observed {
 		if !o.unchanged(root) {
 			return errDirenvChanged
 		}
@@ -74,7 +86,7 @@ func (o observedHostFile) unchanged(root *os.File) bool {
 	var info fs.FileInfo
 	var err error
 	if path.IsAbs(o.name) {
-		if resolvedDir(o.name) != o.resolved {
+		if resolved, _ := traceDir(path.Dir(o.name)); resolved != o.resolved {
 			return false
 		}
 		info, err = lstatOutside(o.name)
@@ -84,46 +96,211 @@ func (o observedHostFile) unchanged(root *os.File) bool {
 	return err == nil && (info == nil) == (o.info == nil) && (info == nil || sameHostVersion(o.info, info))
 }
 
-// envrcFiles は、作業ツリー内の .envrc を名前順に返す。無視されたもの、追跡されて
-// いないもの、入れ子のチェックアウトの中にあるものも含める。Git のディレクトリと
-// セッションの成果物は除く。git ls-files は入れ子のリポジトリの中を列挙しない
-// ので、ディレクトリを直接たどる。シンボリックリンクのディレクトリはたどらない。
-func (m *Mirror) envrcFiles(ctx context.Context) ([]string, error) {
-	var names []string
-	err := filepath.WalkDir(m.root, func(file string, entry fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if file == m.root {
-			return err
-		}
-		name := strings.TrimPrefix(file, m.root+"/")
-		if err != nil {
-			// 中を一覧できないディレクトリでも、direnv は .envrc を読めることがある。
-			if entry != nil && entry.IsDir() {
-				if _, statErr := os.Lstat(path.Join(file, ".envrc")); statErr == nil {
-					names = append(names, path.Join(name, ".envrc"))
-				}
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" || excludedFromSession(name, m.excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.Name() == ".envrc" && !excludedFromSession(name, m.excludes) {
-			names = append(names, name)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("locate direnv configuration: %w", err)
+// envrcScan は、作業ツリーにある .envrc と、たどったディレクトリの状態を記録する。
+// 無視されたもの、追跡されていないもの、入れ子のチェックアウトの中にあるものも
+// 含め、Git のディレクトリとセッションの成果物は除く。git ls-files は入れ子の
+// リポジトリの中を列挙しないので、ディレクトリを直接たどる。シンボリックリンクの
+// ディレクトリはたどらない。
+//
+// ディレクトリに項目を作る、消す、名前を変えると、そのディレクトリの mtime と
+// ctime が変わる（POSIX の定め）。そこで2回目からは、状態が変わったディレクトリ
+// だけを読み直す。
+type envrcScan struct {
+	names map[string]bool
+	dirs  map[string]dirState
+	// 中を一覧できないが、入ることはできるディレクトリ。direnv はその中の
+	// .envrc を読めるので、依存先を特定できない。
+	unreadable map[string]bool
+	reads      int // 読んだディレクトリの数。テストで使う。
+}
+
+type dirState struct {
+	dev, ino     uint64
+	mtime, ctime syscall.Timespec
+	// 読んだ時刻に近い時刻に変わったディレクトリは、同じ時刻のうちにさらに
+	// 変わっても mtime が変わらないことがある。次回も必ず読み直す。
+	racy bool
+}
+
+// racySlack は、時刻の粒度の粗いファイルシステムにも足りる余裕。
+var racySlack = time.Second
+
+func (m *Mirror) newEnvrcScan(ctx context.Context) (*envrcScan, error) {
+	s := &envrcScan{names: map[string]bool{}, dirs: map[string]dirState{}, unreadable: map[string]bool{}}
+	return s, m.scanTree(ctx, s, ".")
+}
+
+// sortedNames returns the .envrc names found by the scan.
+func (s *envrcScan) sortedNames() []string {
+	names := make([]string, 0, len(s.names))
+	for name := range s.names {
+		names = append(names, name)
 	}
 	slices.Sort(names)
-	return names, nil
+	return names
+}
+
+// scanTree records dir and everything below it.
+func (m *Mirror) scanTree(ctx context.Context, s *envrcScan, dir string) error {
+	subdirs, err := m.scanDir(ctx, s, dir)
+	if err != nil {
+		return err
+	}
+	for _, sub := range subdirs {
+		if err := m.scanTree(ctx, s, sub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanDir reads one directory. It records the directory's state from before
+// the read and the .envrc directly in it, and returns its subdirectories.
+func (m *Mirror) scanDir(ctx context.Context, s *envrcScan, dir string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.reads++
+	delete(s.unreadable, dir)
+	delete(s.names, path.Join(dir, ".envrc"))
+	abs := filepath.Join(m.root, dir)
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		// 消えたか、ディレクトリでなくなった。親ディレクトリの状態が変わっている。
+		delete(s.dirs, dir)
+		return nil, nil
+	}
+	if err != nil && !errors.Is(err, fs.ErrPermission) {
+		return nil, err
+	}
+	var entries []fs.DirEntry
+	readStart := time.Now()
+	if err == nil {
+		defer f.Close()
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, statErr
+		}
+		s.dirs[dir] = newDirState(info, readStart)
+		entries, err = f.ReadDir(-1)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		if info, statErr := os.Lstat(abs); statErr == nil {
+			s.dirs[dir] = newDirState(info, readStart)
+		}
+		// 入ることもできなければ、direnv もその中の .envrc を読めない。
+		if syscall.Access(abs, 1) == nil {
+			s.unreadable[dir] = true
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var subdirs []string
+	for _, entry := range entries {
+		name := path.Join(dir, entry.Name())
+		if excludedFromSession(name, m.excludes) {
+			continue
+		}
+		if entry.IsDir() {
+			if entry.Name() != ".git" {
+				subdirs = append(subdirs, name)
+			}
+		} else if entry.Name() == ".envrc" {
+			s.names[name] = true
+		}
+	}
+	return subdirs, nil
+}
+
+func newDirState(info fs.FileInfo, readStart time.Time) dirState {
+	st := info.Sys().(*syscall.Stat_t)
+	latest := time.Unix(st.Mtim.Unix())
+	if changed := time.Unix(st.Ctim.Unix()); changed.After(latest) {
+		latest = changed
+	}
+	return dirState{
+		dev: st.Dev, ino: st.Ino, mtime: st.Mtim, ctime: st.Ctim,
+		racy: !latest.Before(readStart.Add(-racySlack)),
+	}
+}
+
+func (d dirState) sameDirectory(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.IsDir() && st.Dev == d.dev && st.Ino == d.ino
+}
+
+func (d dirState) unchanged(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return !d.racy && d.sameDirectory(info) && ok && st.Mtim == d.mtime && st.Ctim == d.ctime
+}
+
+// refreshEnvrcScan は、前回から状態が変わったディレクトリだけを読み直す。
+// 別のディレクトリに置き換わったものは、その下をたどり直す。
+func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
+	var changed []string
+	for dir, state := range s.dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := os.Lstat(filepath.Join(m.root, dir))
+		if err != nil || !state.unchanged(info) {
+			changed = append(changed, dir)
+		}
+	}
+	// 親を先に読み直す。
+	slices.Sort(changed)
+	for _, dir := range changed {
+		state, recorded := s.dirs[dir]
+		if !recorded {
+			continue // 親を読み直したときに、記録から外れた。
+		}
+		info, err := os.Lstat(filepath.Join(m.root, dir))
+		if err != nil || !state.sameDirectory(info) {
+			s.forget(dir)
+			if err == nil && info.IsDir() {
+				if err := m.scanTree(ctx, s, dir); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		subdirs, err := m.scanDir(ctx, s, dir)
+		if err != nil {
+			return err
+		}
+		for _, sub := range subdirs {
+			if _, known := s.dirs[sub]; !known {
+				if err := m.scanTree(ctx, s, sub); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// forget removes dir and everything below it from the scan.
+func (s *envrcScan) forget(dir string) {
+	below := func(name string) bool {
+		return dir == "." || name == dir || strings.HasPrefix(name, dir+"/")
+	}
+	for name := range s.dirs {
+		if below(name) {
+			delete(s.dirs, name)
+		}
+	}
+	for name := range s.unreadable {
+		if below(name) {
+			delete(s.unreadable, name)
+		}
+	}
+	for name := range s.names {
+		if below(name) {
+			delete(s.names, name)
+		}
+	}
 }
 
 // lstatOutside は、作業ツリーの外のファイルの情報を返す。ないときは nil。
@@ -135,14 +312,48 @@ func lstatOutside(file string) (fs.FileInfo, error) {
 	return info, err
 }
 
-// resolvedDir は、file の親ディレクトリのシンボリックリンクをたどった先を返す。
-// たどれなければ "" を返す。
-func resolvedDir(file string) string {
-	dir, err := filepath.EvalSymlinks(path.Dir(file))
-	if err != nil {
-		return ""
+// traceDir は、dir のシンボリックリンクをたどった先と、たどる途中で調べた
+// パス（シンボリックリンク自体を含む）を返す。たどれなければ "" を返す。
+func traceDir(dir string) (string, []string) {
+	var visited []string
+	rest := strings.Split(path.Clean(dir), "/")
+	current := "/"
+	for links := 0; len(rest) > 0; {
+		part := rest[0]
+		rest = rest[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			current = path.Dir(current)
+			continue
+		}
+		next := path.Join(current, part)
+		visited = append(visited, next)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", visited
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			if !info.IsDir() {
+				return "", visited
+			}
+			current = next
+			continue
+		}
+		if links++; links > 40 {
+			return "", visited
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", visited
+		}
+		if path.IsAbs(target) {
+			current = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
 	}
-	return dir
+	return current, visited
 }
 
 // lstatHostFile returns nil when name or one of its directories is absent.
@@ -207,12 +418,16 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 			// code. Session artifacts and Git's own directories are separate.
 			// 一覧はキャッシュせず、毎回取り直す。キャッシュすると、ホストで追加された
 			// .envrc を見落とす。
-			listed, err := m.envrcFiles(ctx)
+			scan, err := m.newEnvrcScan(ctx)
 			if err != nil {
-				return p, err
+				return p, fmt.Errorf("locate direnv configuration: %w", err)
 			}
-			p.listed = listed
-			for _, name := range listed {
+			if len(scan.unreadable) != 0 {
+				// 中を一覧できないディレクトリにも、direnv が読む .envrc があるかもしれない。
+				return hostReviewPolicy{all: true}, nil
+			}
+			p.scan, p.listed = scan, scan.sortedNames()
+			for _, name := range p.listed {
 				if inNestedCheckout(root, name) {
 					outside = append(outside, path.Join(m.root, name))
 				} else {
@@ -229,7 +444,20 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 				continue
 			}
 			seen[file] = true
-			resolved := resolvedDir(file)
+			resolved, visited := traceDir(path.Dir(file))
+			// 参照経路のうち作業ツリーの中にあるもの（シンボリックリンクを含む）は、
+			// VM が書き換えて読み込み先を変えられないよう、確認の対象にする。
+			for _, v := range visited {
+				if !strings.HasPrefix(v, m.root+"/") {
+					continue
+				}
+				for part := strings.TrimPrefix(v, m.root+"/"); part != "."; part = path.Dir(part) {
+					p.paths[part] = true
+					if w := want[part].version; w.kind == tar.TypeSymlink && w != m.base[part] {
+						return hostReviewPolicy{all: true}, nil
+					}
+				}
+			}
 			if name, ok := m.sessionName(root, file, resolved); ok {
 				// シンボリックリンクをたどって作業ツリーに入る参照は、作業ツリー内の
 				// 名前として扱い、VM の版もそちらで確かめる。たどった経路も記録する。

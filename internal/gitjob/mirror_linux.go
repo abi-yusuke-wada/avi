@@ -237,6 +237,10 @@ func (m *Mirror) DescribeConflict(name string) string {
 	if m.review.requires(name) {
 		description += "; host tools may run this file, so the user must review the VM version"
 	}
+	if c.host.kind == '!' {
+		// 無視規則などでホストがこのパスを使えない間は、VM の版を選んでも反映できない。
+		description += "; the VM version cannot be reflected while the host ignores or cannot use this path, so keep the host version, or make the path usable on the host (for example, remove the ignore rule) and ask again"
+	}
 	return description + ")"
 }
 
@@ -306,7 +310,13 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			return m.conflicts(), fmt.Errorf("%q changed since the conflict was reported; review it again", resolving)
 		}
 		if !keepHost {
-			if err := m.applyFile(ctx, root, resolving, host, guest, contents, false); err != nil {
+			err := m.applyFile(ctx, root, resolving, host, guest, contents, false)
+			var notice *publishedNotice
+			if errors.As(err, &notice) {
+				retained = append(retained, fmt.Errorf("resolve %q: %w", resolving, notice))
+				err = nil
+			}
+			if err != nil {
 				return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
 			}
 		}
@@ -378,6 +388,12 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 				return m.conflicts(), reviewErr
 			}
 			m.review = review
+		}
+		var notice *publishedNotice
+		if errors.As(err, &notice) {
+			// 反映はできた。退避した版の場所だけを知らせる。
+			retained = append(retained, fmt.Errorf("reflect VM change to %q: %w", name, notice))
+			err = nil
 		}
 		var kept *retainedError
 		if errors.As(err, &kept) {
@@ -739,6 +755,7 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		defer syscall.Unlink(staged)
 	}
 	var checked *checkedHostFile
+	var published *publishedNotice
 	if base.kind != 0 {
 		checked, err = pinHostVersion(ctx, dest, base, perm)
 		if err != nil {
@@ -752,19 +769,8 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// コピーの間に、利用者がこのパスを無視対象にしたかもしれない。最初の判定で
-	// 保留されたはずの更新が手元の版を上書きしないよう、公開の直前に取り直す。
-	if ignored, err := m.ignored(ctx, name); err != nil {
+	if err := m.checkBeforePublishing(ctx, root, name, want.version.kind != 0, checkDirenv); err != nil {
 		return err
-	} else if ignored {
-		return errHostChanged
-	}
-	// direnv の設定の確認は、公開の直前に最後に行う。
-	if checkDirenv {
-		// 削除はコードを持ち込めないので、.envrc の一覧までは取り直さない。
-		if err := m.verifyDirenv(ctx, root, want.version.kind != 0); err != nil {
-			return err
-		}
 	}
 	if base.kind == 0 {
 		if err := os.Link(staged, dest); err != nil {
@@ -777,7 +783,11 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		// 親ディレクトリが移動していたら、取り出したホストの版を移動先で戻す。
 		return checkMirrorParent(root, name, parent)
 	}, m.log); err != nil {
-		return err
+		var notice *publishedNotice
+		if !errors.As(err, &notice) {
+			return err
+		}
+		published = notice
 	}
 	// Publication used the pinned descriptor. If an editor moved its directory,
 	// the change landed there; leave the original worktree path pending.
@@ -786,6 +796,33 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	}
 	if want.version.kind == 0 {
 		pruneEmptyParents(root, name)
+	}
+	if published != nil {
+		return published
+	}
+	return nil
+}
+
+// checkBeforePublishing は、公開の直前の確認をまとめる。時間のかかる .envrc の
+// 増減の確認を先に行い、無視の判定と Gitlink の確認、direnv の設定の版の照合を
+// 公開の直前に置く。checkDirenv は、利用者が選んだ版を反映するときは false。
+func (m *Mirror) checkBeforePublishing(ctx context.Context, root *os.File, name string, adding, checkDirenv bool) error {
+	// 削除はコードを持ち込めないので、.envrc の増減までは確かめない。
+	if checkDirenv && adding {
+		if err := m.verifyEnvrcSet(ctx); err != nil {
+			return err
+		}
+	}
+	// コピーの間に、利用者がこのパスを無視対象にしたり、Gitlink としてステージ
+	// したりしたかもしれない。最初の判定で保留されたはずの更新が手元の版を
+	// 上書きしないよう、取り直す。
+	if ignored, err := m.ignored(ctx, name); err != nil {
+		return err
+	} else if ignored {
+		return errHostChanged
+	}
+	if checkDirenv {
+		return m.verifyDirenvVersions(root)
 	}
 	return nil
 }

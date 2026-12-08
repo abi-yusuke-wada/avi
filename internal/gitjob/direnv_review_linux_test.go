@@ -2,12 +2,14 @@ package gitjob
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMirrorReviewsLiteralDirenvDependencies(t *testing.T) {
@@ -169,8 +171,41 @@ func TestVerifyDirenvChecksVersionsLast(t *testing.T) {
 	ctx := &onFirstRead{Context: f.ctx, run: func() {
 		writeMirrorFile(t, f.repo, ".envrc", "source_env ./settings\n")
 	}}
-	if err := f.mirror.verifyDirenv(ctx, root, true); !errors.Is(err, errDirenvChanged) {
+	if err := f.mirror.checkBeforePublishing(ctx, root, "settings", true, true); !errors.Is(err, errDirenvChanged) {
 		t.Fatalf("a save during the listing went unnoticed: %v", err)
+	}
+}
+
+// 公開直前の確認は、.envrc の一覧の後に無視の判定と Gitlink の確認を行う。一覧を
+// 取っている間にパスが Gitlink としてステージされても見逃さない。
+func TestCheckBeforePublishingRechecksGitlinkAfterListing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".envrc", "# no dependencies\n")
+	f.start()
+	writeMirrorFile(t, f.vm, "module", "VM\n")
+	contents, err := os.Open(f.snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer contents.Close()
+	want, err := readMirrorArchive(f.ctx, contents, f.mirror.excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f.mirror.review, err = f.mirror.direnvReview(f.ctx, root, contents, want)
+	if err != nil || f.mirror.review.all {
+		t.Fatalf("policy = %+v, error = %v", f.mirror.review, err)
+	}
+	ctx := &onFirstRead{Context: f.ctx, run: func() {
+		f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	}}
+	if err := f.mirror.checkBeforePublishing(ctx, root, "module", true, true); !errors.Is(err, errHostChanged) {
+		t.Fatalf("a gitlink staged during the listing went unnoticed: %v", err)
 	}
 }
 
@@ -249,5 +284,90 @@ func TestMirrorReviewsEnvrcInNestedCheckout(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 公開のたびの .envrc の確認は、作業ツリー全体ではなく、変わったディレクトリ
+// だけを読み直す。新しいディレクトリの下にできた .envrc も見つける。
+func TestEnvrcScanRereadsOnlyChangedDirectories(t *testing.T) {
+	original := racySlack
+	racySlack = 20 * time.Millisecond
+	t.Cleanup(func() { racySlack = original })
+	f := newMirrorFixture(t)
+	for i := range 20 {
+		writeMirrorFile(t, f.repo, fmt.Sprintf("dir%d/sub/file", i), "x")
+	}
+	f.start()
+	time.Sleep(100 * time.Millisecond)
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := scan.reads
+	time.Sleep(100 * time.Millisecond)
+	scan.reads = 0
+	if err := f.mirror.refreshEnvrcScan(f.ctx, scan); err != nil || scan.reads != 0 {
+		t.Fatalf("unchanged worktree reread %d of %d directories: %v", scan.reads, full, err)
+	}
+	writeMirrorFile(t, f.repo, "dir7/sub/.envrc", "# new\n")
+	writeMirrorFile(t, f.repo, "dir3/new/deep/.envrc", "# new\n")
+	scan.reads = 0
+	if err := f.mirror.refreshEnvrcScan(f.ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	if !scan.names["dir7/sub/.envrc"] || !scan.names["dir3/new/deep/.envrc"] || scan.reads > 4 {
+		t.Fatalf("found %v after rereading %d of %d directories", scan.sortedNames(), scan.reads, full)
+	}
+}
+
+// 入ることはできても中を一覧できないディレクトリには、direnv が読む .envrc が
+// あるかもしれない。依存先が分からないので、すべての変更を確認の対象にする。
+// 入ることもできないディレクトリの .envrc は、direnv も読めない。
+func TestMirrorReviewsAllWhenEnvrcDirectoryCannotBeListed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can list every directory")
+	}
+	for _, tc := range []struct {
+		name    string
+		mode    os.FileMode
+		pending []string
+	}{
+		{"searchable", 0o100, []string{"z.txt"}},
+		{"closed", 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			f.start()
+			writeMirrorFile(t, f.repo, "locked/sub/.envrc", "use flake\n")
+			locked := filepath.Join(f.repo, "locked")
+			if err := os.Chmod(locked, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(locked, 0o700) })
+			writeMirrorFile(t, f.vm, "z.txt", "ordinary\n")
+			f.apply(tc.pending...)
+		})
+	}
+}
+
+// 親ディレクトリの .envrc が作業ツリー内のシンボリックリンクを経由してファイルを
+// 読む場合、そのリンクを VM の変更で書き換えさせない。
+func TestMirrorProtectsLinksOnParentEnvrcPath(t *testing.T) {
+	f := newMirrorFixture(t)
+	root := f.git("rev-parse", "--show-toplevel")
+	writeMirrorFile(t, f.repo, "real/settings", "# reviewed\n")
+	writeMirrorFile(t, f.repo, "other/settings", "# not reviewed\n")
+	if err := os.Symlink("real", filepath.Join(f.repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, filepath.Dir(root), ".envrc", "source_env "+filepath.Base(root)+"/link/settings\n")
+	f.start()
+	// VM はリンクを other に向け直す。
+	if err := errors.Join(os.Remove(filepath.Join(f.vm, "link")), os.Symlink("other", filepath.Join(f.vm, "link"))); err != nil {
+		t.Fatal(err)
+	}
+	f.apply("link")
+	if target, err := os.Readlink(filepath.Join(f.repo, "link")); err != nil || target != "real" {
+		t.Fatalf("link on the direnv path = %q, %v", target, err)
 	}
 }

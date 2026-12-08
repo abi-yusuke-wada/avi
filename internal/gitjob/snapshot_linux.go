@@ -102,19 +102,21 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	}()
 	included = names[:0]
 	archived := make(map[string]bool, len(names))
+	versions := make(map[string]fs.FileInfo, len(names))
 	var absent []string
 	for _, name := range names {
-		written, err := archiveFile(ctx, writer, root, name)
+		version, err := archiveFile(ctx, writer, root, name)
 		if omitNested && errors.Is(err, errNestedCheckout) {
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("snapshot %q: %w", name, err)
 		}
-		if !written {
+		if version == nil {
 			absent = append(absent, name)
 			continue
 		}
+		versions[name] = version
 		// コピー中にファイルとディレクトリが入れ替わると、各パスの検査が通っても
 		// 親と子を両方書き込むことがある。readMirrorArchive はこのアーカイブを
 		// 拒否するので、作業ツリーを列挙し直す。名前は整列済みで、親が先に来る。
@@ -139,20 +141,47 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		}
 	}
 	if omitNested {
-		// 検証用のスナップショットは、サブモジュールの中を送らない。列挙の後に、
-		// ホストでディレクトリが Gitlink としてステージされたかもしれないので、
-		// 書き込んだパスを今のインデックスと照らし合わせ、配下にあれば列挙からやり直す。
-		gitlinks, err := indexGitlinks(ctx, top, log)
-		if err != nil {
+		if err := recheckVerificationSnapshot(ctx, top, log, included, versions); err != nil {
 			return nil, err
-		}
-		for _, name := range included {
-			if excludedFromSession(name, gitlinks) {
-				return nil, fmt.Errorf("snapshot %q is now inside a submodule: %w", name, errHostChanged)
-			}
 		}
 	}
 	return included, ctx.Err()
+}
+
+// recheckVerificationSnapshot は、検証用のスナップショットを書き終えた後に、
+// 書き込んだパスを確かめ直す。エラーは errHostChanged を包むので、呼び出し側は
+// 列挙からやり直す。検証の結果がどの時点の作業ツリーに当てはまるかを示せるよう、
+// 次のことを確かめる。
+//   - コピーし終えたファイルが、その後のコピーの間に保存し直されていない
+//   - 親ディレクトリが入れ子のチェックアウトになっていない
+//   - 親ディレクトリが Gitlink としてステージされていない（サブモジュールの中は送らない）
+//
+// VM 側のスナップショットでは確かめない。VM に残ったプロセスがファイルを書き続ける
+// と、何度作り直しても通らなくなるため。
+func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer, included []string, versions map[string]fs.FileInfo) error {
+	checked := make(map[string]bool)
+	for _, name := range included {
+		current, err := os.Lstat(filepath.Join(top, name))
+		if err != nil || !sameHostVersion(versions[name], current) {
+			return fmt.Errorf("snapshot %q changed during the copy: %w", name, errHostChanged)
+		}
+		for dir := path.Dir(name); dir != "." && !checked[dir]; dir = path.Dir(dir) {
+			checked[dir] = true
+			if _, err := os.Lstat(filepath.Join(top, dir, ".git")); err == nil {
+				return fmt.Errorf("snapshot %q is now inside a nested checkout: %w", name, errHostChanged)
+			}
+		}
+	}
+	gitlinks, err := indexGitlinks(ctx, top, log)
+	if err != nil {
+		return err
+	}
+	for _, name := range included {
+		if excludedFromSession(name, gitlinks) {
+			return fmt.Errorf("snapshot %q is now inside a submodule: %w", name, errHostChanged)
+		}
+	}
+	return nil
 }
 
 // indexGitlinks returns the gitlinks in the current index.
@@ -306,16 +335,17 @@ func archivedMode(mode fs.FileMode) int64 {
 	return int64(0o600 | (mode.Perm() & 0o111))
 }
 
-func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name string) (bool, error) {
+// archiveFile returns the version it wrote, or nil if name is absent.
+func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name string) (fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, err
 	}
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return false, nil // A tracked parent directory was removed or replaced.
+		return nil, nil // A tracked parent directory was removed or replaced.
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if parent != root {
 		defer parent.Close()
@@ -325,34 +355,40 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	source := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 	info, err := os.Lstat(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil // A tracked file was removed from the worktree.
+		return nil, nil // A tracked file was removed from the worktree.
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	written, err := archiveSnapshotEntry(ctx, writer, source, name, info)
-	if err != nil || !written || parent == root {
-		return written, err
+	if err != nil || !written {
+		return nil, err
+	}
+	if parent == root {
+		return info, nil
 	}
 	// A nested checkout can appear, or the directory be replaced, while the
 	// file is being copied. Discard this archive and take a fresh snapshot.
 	current, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, errNestedCheckout) {
-		return false, errHostChanged
+		return nil, errHostChanged
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer current.Close()
 	pinned, err := parent.Stat()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	visible, err := current.Stat()
 	if err == nil && !os.SameFile(pinned, visible) {
 		err = errHostChanged
 	}
-	return err == nil, err
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // info is the version selected for this archive. If the entry is replaced

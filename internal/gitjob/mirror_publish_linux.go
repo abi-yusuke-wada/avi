@@ -102,6 +102,20 @@ func retained(cause error, format string, args ...any) error {
 	return &retainedError{fmt.Sprintf(format, args...), cause}
 }
 
+// publishedNotice は、VM の版を反映できたうえで、利用者に知らせることがある
+// ときに返す。呼び出し側は反映を記録し、知らせる内容だけを返す。
+type publishedNotice struct{ message string }
+
+func (e *publishedNotice) Error() string { return e.message }
+
+// leaseBreakPending は、f の読み取りリースを外すのを待って、書き込み用に開こう
+// としているプロセスがあるかを返す。その open はリースを外した後に続き、
+// 待ち始めたときの inode を開く。f はリースを持っていること。
+func leaseBreakPending(f *os.File) bool {
+	lease, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_GETLEASE, 0)
+	return e == 0 && lease != syscall.F_RDLCK
+}
+
 // Open the recovery slot on the same filesystem through the pinned parent.
 // Never remove a nonempty recovery directory; its contents may belong to an
 // editor that saved between our validation and publication. confirm runs after
@@ -208,6 +222,11 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 	if checked.keepBackup {
 		_, err = fmt.Fprintf(log, "Previous version of %q retained at %q (file leases unavailable).\n", path.Join(visibleDir, path.Base(dest)), held("version"))
 		return err
+	}
+	if checked.info.Mode().IsRegular() && leaseBreakPending(checked.file) {
+		// エディターが取り出したホストの版を書き込み用に開こうとして、リースが
+		// 外れるのを待っている。その保存を取り出せるよう、退避先の名前を残す。
+		return &publishedNotice{fmt.Sprintf("an editor was opening the previous host version of %q for writing; it is kept at %q, where that save goes", path.Join(visibleDir, path.Base(dest)), held("version"))}
 	}
 	return os.Remove(saved)
 }
@@ -328,6 +347,7 @@ func restoreNewerSave(saved, dest string, held func(string) string, first fs.Fil
 // A user might have opened the briefly visible VM file for an in-place save
 // before rollback. Retain its inode if that cannot be ruled out.
 func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, digest [sha256.Size]byte) error {
+	var leased *os.File
 	if staged.Mode().IsRegular() {
 		f, err := os.OpenFile(saved, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if err != nil {
@@ -337,6 +357,7 @@ func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, dige
 		if err := readLease(f); err != nil {
 			return err
 		}
+		leased = f
 		// A writer may have saved and closed just before we took the lease.
 		// Compare the leased inode itself, and keep the lease through unlink.
 		current, err := f.Stat()
@@ -360,6 +381,10 @@ func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, dige
 	}
 	if !sameMovedFile(staged, current) {
 		return errHostChanged
+	}
+	if leased != nil && leaseBreakPending(leased) {
+		// エディターが VM の版を書き込み用に開こうとして待っている。消さずに残す。
+		return fmt.Errorf("an editor is opening the VM version for writing: %w", errHostChanged)
 	}
 	return os.Remove(saved)
 }

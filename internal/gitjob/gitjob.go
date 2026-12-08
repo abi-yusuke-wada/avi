@@ -17,6 +17,15 @@ import (
 // workdir cannot change the configuration that Diff later runs with. The
 // caller removes both directories after the job, including on setup failure.
 func Checkout(ctx context.Context, source, revision, workdir, gitDir string, log io.Writer) (string, error) {
+	// git init はチェックアウトの中で動くので、相対パスの gitDir をそこから解決
+	// し直してしまう。呼び出し元から見たパスのまま渡せるよう、絶対パスにする。
+	workdir, err := filepath.Abs(workdir)
+	if err != nil {
+		return "", fmt.Errorf("resolve checkout directory: %w", err)
+	}
+	if gitDir, err = filepath.Abs(gitDir); err != nil {
+		return "", fmt.Errorf("resolve Git directory: %w", err)
+	}
 	commit, err := gitOutput(ctx, source, log, "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve revision %q: %w", revision, err)
@@ -104,6 +113,13 @@ func gitOutput(ctx context.Context, dir string, log io.Writer, args ...string) (
 func repositoryEnv(workdir, gitDir string) []string {
 	if gitDir == "" {
 		return nil
+	}
+	// Git はチェックアウトの中で動くので、相対パスは絶対パスにして渡す。
+	if abs, err := filepath.Abs(gitDir); err == nil {
+		gitDir = abs
+	}
+	if abs, err := filepath.Abs(workdir); err == nil {
+		workdir = abs
 	}
 	return []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workdir}
 }
