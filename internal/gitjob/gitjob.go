@@ -53,7 +53,12 @@ func Checkout(ctx context.Context, source, revision, workdir, gitDir string, log
 // Diff writes the final working tree changes against commit, including new
 // nonignored files. A temporary index leaves the checkout's index untouched.
 // A nonempty gitDir is used instead of whatever .git the workdir contains.
-func Diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Writer) (err error) {
+func Diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Writer) error {
+	return diff(ctx, workdir, gitDir, commit, patch, log, nil)
+}
+
+// diff は、record があれば、作業ツリーの変更を一時インデックスに加えた後に呼ぶ。
+func diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Writer, record func(indexDir string, env []string) error) (err error) {
 	indexDir, err := os.MkdirTemp(filepath.Dir(workdir), "avi-index-")
 	if err != nil {
 		return fmt.Errorf("create temporary index directory: %w", err)
@@ -73,6 +78,11 @@ func Diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Wri
 	}
 	if err := runGit(ctx, workdir, env, log, log, "add", "--all", "--", "."); err != nil {
 		return fmt.Errorf("record checkout changes: %w", err)
+	}
+	if record != nil {
+		if err := record(indexDir, env); err != nil {
+			return fmt.Errorf("record shared files: %w", err)
+		}
 	}
 	if err := runGit(ctx, workdir, env, patch, log,
 		"diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",

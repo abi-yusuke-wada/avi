@@ -1,7 +1,9 @@
 package qemuvm
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -134,7 +137,7 @@ func (vm *VM) CloseKeepingDisk(dir string) (string, error) {
 	kept := filepath.Join(dir, "vm-disk.qcow2")
 	err := os.Rename(disk, kept)
 	if err == nil {
-		err = os.RemoveAll(vm.dir)
+		err = errors.Join(os.RemoveAll(vm.dir), keepBackingImage(kept))
 		vm.dir = ""
 		return kept, err
 	}
@@ -154,7 +157,80 @@ func (vm *VM) CloseKeepingDisk(dir string) (string, error) {
 		}
 	}
 	vm.dir = ""
-	return disk, nil
+	return disk, keepBackingImage(disk)
+}
+
+// keepBackingImage は、残したディスクが差分の元にする Nix ストアのイメージを、
+// GC で消されないようにする。ディスクの隣に、そのイメージへの GC ルートを作る。
+// ベースイメージは VM を作り直すと使われなくなり、ほかに参照がなければ消える。
+func keepBackingImage(disk string) error {
+	backing, err := qcow2BackingFile(disk)
+	if err != nil {
+		return fmt.Errorf("read the VM disk's base image: %w", err)
+	}
+	storePath, ok := nixStorePath(backing)
+	if !ok {
+		return nil
+	}
+	if err := addGCRoot(filepath.Join(filepath.Dir(disk), "vm-disk-base"), storePath); err != nil {
+		return fmt.Errorf("keep the VM disk's base image %s: %w", backing, err)
+	}
+	return nil
+}
+
+// addGCRoot は、link を storePath への GC ルートにする。テストで差し替える。
+var addGCRoot = func(link, storePath string) error {
+	out, err := exec.Command("nix-store", "--add-root", link, "--indirect", "--realise", storePath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nix-store --add-root: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// qcow2BackingFile は、qcow2 イメージが差分の元にするファイルの名前を返す。
+// qcow2 でないか、元にするファイルがなければ "" を返す。
+func qcow2BackingFile(disk string) (string, error) {
+	f, err := os.Open(disk)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var header [20]byte
+	if _, err := io.ReadFull(f, header[:]); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	if string(header[:4]) != "QFI\xfb" {
+		return "", nil
+	}
+	offset := binary.BigEndian.Uint64(header[8:16])
+	size := binary.BigEndian.Uint32(header[16:20])
+	if offset == 0 || size == 0 {
+		return "", nil
+	}
+	// qcow2 の仕様では、名前は 1023 バイトまで。
+	if size > 1023 || offset > 1<<40 {
+		return "", fmt.Errorf("invalid qcow2 backing file name (offset %d, size %d)", offset, size)
+	}
+	name := make([]byte, size)
+	if _, err := f.ReadAt(name, int64(offset)); err != nil {
+		return "", err
+	}
+	return string(name), nil
+}
+
+// nixStorePath は、Nix ストアの中のファイルについて、それを含むストアパスを返す。
+func nixStorePath(file string) (string, bool) {
+	const store = "/nix/store/"
+	if !strings.HasPrefix(file, store) {
+		return "", false
+	}
+	name, _, _ := strings.Cut(strings.TrimPrefix(file, store), "/")
+	if name == "" || name == "." || name == ".." {
+		return "", false
+	}
+	return store + name, true
 }
 
 func (vm *VM) stop() error {

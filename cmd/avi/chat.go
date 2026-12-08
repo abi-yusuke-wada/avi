@@ -143,7 +143,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		}
 		disk, err := vm.CloseKeepingDisk(out)
 		if disk != "" {
-			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.\n", disk)
+			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.\n", disk)
 		}
 		if err != nil {
 			jobErr = errors.Join(jobErr, fmt.Errorf("keep VM disk with unsaved changes: %w", err))

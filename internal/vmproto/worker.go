@@ -61,12 +61,15 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) (err err
 	}
 	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log}
 	defer func() {
-		// 転送が途中で切れるなど異常に終わった場合、ホストに同期していない
-		// 編集が残っている可能性があるので、ロード済みのチェックアウトを残す。
-		if err != nil && g.baseline != "" {
-			fmt.Fprintf(log, "guest session failed; retained guest checkout at %s\n", g.checkout)
-		} else {
+		// ロード済みのチェックアウトは消さない。ホストは編集を回収できなかったとき
+		// VM のディスクを残すが、ゲストには接続の終わりが正常な終了かどうか
+		// 分からない。VM はセッションの後にディスクごと破棄される。
+		if g.baseline == "" {
 			os.RemoveAll(root)
+			return
+		}
+		if err != nil {
+			fmt.Fprintf(log, "guest session failed; retained guest checkout at %s\n", g.checkout)
 		}
 	}()
 	if err := writeFrame(port, frame{Operation: "ready", Version: protocolVersion}, nil); err != nil {
@@ -345,10 +348,14 @@ func (g *guest) run(ctx context.Context, checkout, command string) ([]byte, int,
 	return output.bytes(), code, errors.Join(runErr, closeErr, drainErr)
 }
 
+// snapshotStarting は、テストがスナップショットの作成中を再現するためのもの。
+var snapshotStarting = func(context.Context) {}
+
 func (g *guest) snapshot(ctx context.Context) (*os.File, int64, []string, error) {
 	if g.baseline == "" {
 		return nil, 0, nil, errors.New("load a repository snapshot before requesting working files")
 	}
+	snapshotStarting(ctx)
 	path := filepath.Join(g.root, "worktree.tar")
 	published, err := gitjob.SnapshotKeeping(ctx, g.checkout, path, g.baseline, g.log, g.published)
 	if err != nil {
@@ -377,7 +384,9 @@ func (g *guest) patch(ctx context.Context) (_ *os.File, size int64, err error) {
 		}
 	}()
 	writer := patchWriter{file: file}
-	if err := gitjob.Diff(ctx, g.checkout, "", g.baseline, &writer, g.log); err != nil {
+	// ホストと共有したファイルは、後から無視対象になっても回収用のパッチに入れる。
+	// 一度も共有していない無視ファイルは入れない。
+	if err := gitjob.DiffKeeping(ctx, g.checkout, "", g.baseline, g.published, &writer, g.log); err != nil {
 		return nil, 0, err
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {

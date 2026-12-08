@@ -3,6 +3,7 @@ package qemuvm
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -90,5 +91,35 @@ func TestCloseKeepingDiskKeepsOnlyGuestDisk(t *testing.T) {
 	}
 	if err := vm.Close(); err != nil {
 		t.Fatalf("close after keeping the disk: %v", err)
+	}
+}
+
+// 残したディスクは差分イメージなので、元にする Nix ストアのイメージへの GC ルートも残す。
+func TestCloseKeepingDiskKeepsBaseImage(t *testing.T) {
+	const backing = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-avi-guest-disk/nixos.qcow2"
+	dir, out := t.TempDir(), t.TempDir()
+	header := make([]byte, 512)
+	copy(header, "QFI\xfb")
+	binary.BigEndian.PutUint32(header[4:], 3)
+	binary.BigEndian.PutUint64(header[8:], 256)
+	binary.BigEndian.PutUint32(header[16:], uint32(len(backing)))
+	copy(header[256:], backing)
+	if err := os.WriteFile(filepath.Join(dir, "guest.qcow2"), header, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var link, root string
+	original := addGCRoot
+	addGCRoot = func(l, storePath string) error {
+		link, root = l, storePath
+		return nil
+	}
+	t.Cleanup(func() { addGCRoot = original })
+	vm := &VM{dir: dir}
+	disk, err := vm.CloseKeepingDisk(out)
+	if err != nil || disk != filepath.Join(out, "vm-disk.qcow2") {
+		t.Fatalf("kept disk = %q, %v", disk, err)
+	}
+	if link != filepath.Join(out, "vm-disk-base") || root != "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-avi-guest-disk" {
+		t.Fatalf("GC root %q -> %q", link, root)
 	}
 }

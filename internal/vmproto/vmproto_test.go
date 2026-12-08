@@ -300,6 +300,9 @@ func TestGuestSession(t *testing.T) {
 		// それを中断として見分けられ、接続はそのまま使える。
 		exportCtx, stop := context.WithCancel(ctx)
 		defer stop()
+		// ワーカーは cancel を受け取るまで作成を終えない。
+		snapshotStarting = func(ctx context.Context) { <-ctx.Done() }
+		defer func() { snapshotStarting = func(context.Context) {} }()
 		testConn.interruptSent = stop
 		err := client.Snapshot(exportCtx, testSnapshotSink{Writer: io.Discard})
 		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) || !strings.Contains(err.Error(), "guest snapshot: ") {
@@ -606,6 +609,71 @@ func TestFirstSnapshotKeepsBaselineFiles(t *testing.T) {
 	}
 	if files := guestSnapshotFiles(t, ctx, client); files["code.txt"] != "host edit\n" {
 		t.Fatalf("first snapshot dropped the baseline file: %v", files)
+	}
+}
+
+// 接続が正常に閉じても、ロード済みのチェックアウトは残す。ホストは編集を回収
+// できなかったとき VM のディスクを残すので、そこから取り出せるようにする。
+func TestWorkerKeepsLoadedCheckoutWhenHostCloses(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	client := NewClient(host)
+	if err := client.Load(ctx, hostEditSnapshot(t, ctx), ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "echo edited > note"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("edit guest checkout: %#v, %v", r, err)
+	}
+	host.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("serve guest: %v", err)
+	}
+	notes, err := filepath.Glob(filepath.Join(root, "avi-worker-*", "checkout", "note"))
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("loaded checkout after the host closed: %v, %v", notes, err)
+	}
+}
+
+// ホストと共有したファイルは、後から VM で無視対象にして編集しても、回収用の
+// パッチに入る。一度も共有していない無視ファイルは入らない。
+func TestPatchKeepsSharedFilesLaterIgnored(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	snapshot := hostEditSnapshot(t, ctx)
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "echo one > shared.txt && echo private.log > .gitignore && echo secret > private.log"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("create files: %#v, %v", r, err)
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["shared.txt"] != "one\n" {
+		t.Fatalf("shared file missing from the snapshot: %v", files)
+	}
+	if r, err := client.Run(ctx, "echo shared.txt >> .gitignore && echo two > shared.txt"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("ignore and edit the shared file: %#v, %v", r, err)
+	}
+	var patch bytes.Buffer
+	if err := client.Patch(ctx, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch.String(), "b/shared.txt") || !strings.Contains(patch.String(), "+two") || strings.Contains(patch.String(), "b/private.log") {
+		t.Fatalf("patch should keep the shared file and omit the private one, got:\n%s", patch.String())
 	}
 }
 
