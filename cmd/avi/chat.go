@@ -132,7 +132,23 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		cancelBoot()
 		return err
 	}
-	defer func() { jobErr = errors.Join(jobErr, vm.Close()) }()
+	// VM の編集をパッチとして保存できなかったら、VM のディスクを消さずに残す。
+	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
+	// 切れても、そこから編集を取り出せる。
+	keepDisk := false
+	defer func() {
+		if !keepDisk {
+			jobErr = errors.Join(jobErr, vm.Close())
+			return
+		}
+		disk, err := vm.CloseKeepingDisk(out)
+		if disk != "" {
+			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.\n", disk)
+		}
+		if err != nil {
+			jobErr = errors.Join(jobErr, fmt.Errorf("keep VM disk with unsaved changes: %w", err))
+		}
+	}()
 	client := vmproto.NewClient(vm.Conn)
 	err = client.Ready(bootCtx)
 	cancelBoot()
@@ -155,6 +171,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		defer cancel()
 		path, err := saveVMPatch(patchCtx, client, out)
 		if err != nil {
+			keepDisk = true
 			jobErr = errors.Join(jobErr, fmt.Errorf("save VM changes: %w", err))
 			return
 		}

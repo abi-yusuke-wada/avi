@@ -69,3 +69,26 @@ func TestLauncherWorker(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, conn)
 }
+
+func TestCloseKeepingDiskKeepsOnlyGuestDisk(t *testing.T) {
+	dir, out := t.TempDir(), t.TempDir()
+	for name, content := range map[string]string{"guest.qcow2": "disk", "worker.tar": "worker", "proxy.sock": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vm := &VM{dir: dir}
+	disk, err := vm.CloseKeepingDisk(out)
+	if err != nil || disk != filepath.Join(out, "vm-disk.qcow2") {
+		t.Fatalf("kept disk = %q, %v", disk, err)
+	}
+	if content, err := os.ReadFile(disk); err != nil || string(content) != "disk" {
+		t.Fatalf("kept disk content = %q, %v", content, err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("VM directory remains: %v", err)
+	}
+	if err := vm.Close(); err != nil {
+		t.Fatalf("close after keeping the disk: %v", err)
+	}
+}

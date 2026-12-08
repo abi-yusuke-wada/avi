@@ -239,6 +239,11 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 	})
 	if err == nil && response.Error != "" {
 		err = fmt.Errorf("guest %s: %s", request.Operation, response.Error)
+		if request.Operation == "snapshot" {
+			// 作成中に中断されると、本文のないエラー応答が返る。接続は使えるまま
+			// なので、呼び出し側が中断を見分けられるように ctx.Err() も返す。
+			err = errors.Join(err, ctx.Err())
+		}
 	}
 	return response, errors.Join(sourceErr, sink.err, err)
 }

@@ -118,30 +118,7 @@ func TestGuestSession(t *testing.T) {
 	t.Setenv("TMPDIR", guestRoot)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	repo := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
-		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
-	}
-	git("init", "-q")
-	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("committed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	git("add", "code.txt")
-	git("-c", "user.name=Avi Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
-	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("host edit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
-	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
-		t.Fatal(err)
-	}
+	snapshot := hostEditSnapshot(t, ctx)
 
 	host, guest := net.Pipe()
 	done := make(chan error, 1)
@@ -318,6 +295,20 @@ func TestGuestSession(t *testing.T) {
 			}
 		}
 	})
+	t.Run("cancel while the guest creates a snapshot", func(t *testing.T) {
+		// 作成中に中断されたワーカーは、本文のないエラー応答を返す。呼び出し側は
+		// それを中断として見分けられ、接続はそのまま使える。
+		exportCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		testConn.interruptSent = stop
+		err := client.Snapshot(exportCtx, testSnapshotSink{Writer: io.Discard})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) || !strings.Contains(err.Error(), "guest snapshot: ") {
+			t.Fatalf("snapshot canceled during creation: %v", err)
+		}
+		if r, err := client.Run(ctx, "true"); err != nil || r.ExitCode != 0 {
+			t.Fatalf("connection after the canceled snapshot: %#v, %v", r, err)
+		}
+	})
 	t.Run("cancel a large snapshot transfer", func(t *testing.T) {
 		// 中断したら、残りの本文を待たずに中断の印で受信を終え、接続を保つ。
 		const size = 16 << 20
@@ -405,11 +396,13 @@ func TestGuestSession(t *testing.T) {
 }
 
 // 検証のアップロードは、ワーカーがチャンクの一部を受け取った後に1回中断する。
-// 応答の受信は、フレームの一部を読んだ後に1回中断する。
+// 応答の受信は、フレームの一部を読んだ後に1回中断する。interruptSent は、
+// スナップショットの要求を送り終えたところで1回中断する。
 type interruptingConn struct {
 	net.Conn
 	interrupt     context.CancelFunc
 	interruptRead context.CancelFunc
+	interruptSent context.CancelFunc
 }
 
 func (c *interruptingConn) Read(data []byte) (int, error) {
@@ -422,6 +415,11 @@ func (c *interruptingConn) Read(data []byte) (int, error) {
 }
 
 func (c *interruptingConn) Write(data []byte) (int, error) {
+	if c.interruptSent != nil && bytes.HasPrefix(data, []byte(`{"operation":"snapshot"`)) {
+		interrupt := c.interruptSent
+		c.interruptSent = nil
+		defer interrupt()
+	}
 	if len(data) != 4+chunkSize || c.interrupt == nil {
 		return c.Conn.Write(data)
 	}
@@ -551,6 +549,66 @@ func TestWorkerKeepsCheckoutOnBrokenSnapshotTransfer(t *testing.T) {
 	}
 }
 
+// hostEditSnapshot は、code.txt をコミットしたうえで、手元で編集したリポジトリの
+// スナップショットを作る。
+func hostEditSnapshot(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "code.txt")
+	git("-c", "user.name=Avi Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("host edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+// 受領済みのマニフェストがない最初のスナップショットでも、ロードした基準の
+// ファイルは、追跡を外して無視対象にしただけでは消えない。
+func TestFirstSnapshotKeepsBaselineFiles(t *testing.T) {
+	t.Setenv("AVI_TEST_HOST_TOKEN", "dummy token")
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	snapshot := hostEditSnapshot(t, ctx)
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "git rm -q --cached code.txt && echo code.txt > .gitignore"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("untrack and ignore the baseline file: %#v, %v", r, err)
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["code.txt"] != "host edit\n" {
+		t.Fatalf("first snapshot dropped the baseline file: %v", files)
+	}
+}
+
 func guestSnapshotFiles(t *testing.T, ctx context.Context, client *Client) map[string]string {
 	t.Helper()
 	var exported bytes.Buffer
@@ -647,4 +705,13 @@ type waitForRead struct {
 func (c *waitForRead) Read(data []byte) (int, error) {
 	c.once.Do(func() { close(c.started) })
 	return c.Conn.Read(data)
+}
+
+func TestSyncFilesystem(t *testing.T) {
+	if err := syncFilesystem(t.TempDir()); err != nil {
+		t.Fatalf("sync the checkout filesystem: %v", err)
+	}
+	if err := syncFilesystem(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("expected an error for a missing checkout")
+	}
 }

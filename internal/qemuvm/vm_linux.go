@@ -104,6 +104,60 @@ func (vm *VM) connect(ctx context.Context, socket string) (net.Conn, error) {
 
 // Close stops QEMU and removes its overlay, worker image, and host sockets.
 func (vm *VM) Close() error {
+	if err := vm.stop(); err != nil {
+		return err
+	}
+	if vm.dir != "" {
+		if err := os.RemoveAll(vm.dir); err != nil {
+			return fmt.Errorf("remove VM directory: %w", err)
+		}
+		vm.dir = ""
+	}
+	return nil
+}
+
+// CloseKeepingDisk は Close と同じく QEMU を止めるが、ゲストのディスク
+// （ベースイメージへの差分）は消さずに残し、そのパスを返す。ホストが回収できな
+// かった VM 内の編集を、後からディスクから取り出せるようにするためのもの。
+// 同じファイルシステムなら dir に移し、そうでなければ VM のディレクトリに残す。
+func (vm *VM) CloseKeepingDisk(dir string) (string, error) {
+	if err := vm.stop(); err != nil {
+		return "", err
+	}
+	if vm.dir == "" {
+		return "", errors.New("VM directory already removed")
+	}
+	disk := filepath.Join(vm.dir, "guest.qcow2")
+	if _, err := os.Lstat(disk); err != nil {
+		return "", fmt.Errorf("find VM disk: %w", err)
+	}
+	kept := filepath.Join(dir, "vm-disk.qcow2")
+	err := os.Rename(disk, kept)
+	if err == nil {
+		err = os.RemoveAll(vm.dir)
+		vm.dir = ""
+		return kept, err
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return disk, fmt.Errorf("move VM disk: %w", err)
+	}
+	// 別のファイルシステムにある大きなディスクはコピーせず、その場に残す。
+	entries, err := os.ReadDir(vm.dir)
+	if err != nil {
+		return disk, err
+	}
+	for _, entry := range entries {
+		if entry.Name() != "guest.qcow2" {
+			if err := os.RemoveAll(filepath.Join(vm.dir, entry.Name())); err != nil {
+				return disk, err
+			}
+		}
+	}
+	vm.dir = ""
+	return disk, nil
+}
+
+func (vm *VM) stop() error {
 	if vm.Conn != nil {
 		_ = vm.Conn.Close()
 		vm.Conn = nil
@@ -121,12 +175,6 @@ func (vm *VM) Close() error {
 		}
 		<-vm.done
 		vm.process = nil
-	}
-	if vm.dir != "" {
-		if err := os.RemoveAll(vm.dir); err != nil {
-			return fmt.Errorf("remove VM directory: %w", err)
-		}
-		vm.dir = ""
 	}
 	return nil
 }

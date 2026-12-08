@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -213,6 +214,11 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 			output, response.ExitCode, err = g.verify(ctx, archive, request.Command)
 		} else {
 			output, response.ExitCode, err = g.run(ctx, g.checkout, request.Command)
+			// ホストが編集を回収できずに終わると、VM のディスクだけが残る。
+			// コマンドの編集をそのディスクに書き出してから応答する。
+			if syncErr := syncFilesystem(g.checkout); syncErr != nil {
+				fmt.Fprintf(g.log, "write guest checkout to disk: %v\n", syncErr)
+			}
 		}
 		response.Size = int64(len(output))
 		body = bytes.NewReader(output)
@@ -461,4 +467,28 @@ func (w *patchWriter) Write(data []byte) (int, error) {
 	count, err := w.file.Write(data)
 	w.size += int64(count)
 	return count, err
+}
+
+// syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。
+// Go の syscall パッケージには syncfs の番号がないので、アーキテクチャごとに指定する。
+func syncFilesystem(dir string) error {
+	var number uintptr
+	switch runtime.GOARCH {
+	case "amd64":
+		number = 306
+	case "arm64":
+		number = 267
+	default:
+		syscall.Sync()
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, _, e := syscall.Syscall(number, f.Fd(), 0, 0); e != 0 {
+		return e
+	}
+	return nil
 }
