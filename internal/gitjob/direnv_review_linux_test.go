@@ -1,6 +1,8 @@
 package gitjob
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -134,6 +136,117 @@ func TestMirrorFollowsParentEnvrc(t *testing.T) {
 			f.apply(tc.pending...)
 			if _, err := os.Lstat(filepath.Join(f.repo, "settings")); !os.IsNotExist(err) {
 				t.Fatalf("unreviewed dependency of the parent .envrc appeared on host: %v", err)
+			}
+		})
+	}
+}
+
+// 公開直前の確認は、時間のかかる一覧を先に取り、.envrc の版の照合を最後に行う。
+// 一覧を取っている間に .envrc が保存されても見逃さない。
+func TestVerifyDirenvChecksVersionsLast(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".envrc", "# no dependencies\n")
+	f.start()
+	writeMirrorFile(t, f.vm, "settings", "# proposed\n")
+	contents, err := os.Open(f.snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer contents.Close()
+	want, err := readMirrorArchive(f.ctx, contents, f.mirror.excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f.mirror.review, err = f.mirror.direnvReview(f.ctx, root, contents, want)
+	if err != nil || f.mirror.review.all {
+		t.Fatalf("policy = %+v, error = %v", f.mirror.review, err)
+	}
+	ctx := &onFirstRead{Context: f.ctx, run: func() {
+		writeMirrorFile(t, f.repo, ".envrc", "source_env ./settings\n")
+	}}
+	if err := f.mirror.verifyDirenv(ctx, root, true); !errors.Is(err, errDirenvChanged) {
+		t.Fatalf("a save during the listing went unnoticed: %v", err)
+	}
+}
+
+// 親ディレクトリの .envrc がシンボリックリンク経由で作業ツリーのファイルを読む
+// 場合、公開の前にリンクを付け替えられたら気づく。
+func TestMirrorNoticesRetargetedParentEnvrcLink(t *testing.T) {
+	f := newMirrorFixture(t)
+	root := f.git("rev-parse", "--show-toplevel")
+	parent := filepath.Dir(root)
+	writeMirrorFile(t, f.repo, "sub/other", "unchanged\n")
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, parent, ".envrc", "source_env link/settings\n")
+	f.start()
+	writeMirrorFile(t, f.vm, "sub/settings", "# proposed\n")
+	archive := f.snapshot()
+	retargeted := false
+	ctx := publicationContext{f.ctx, func() {
+		staged, err := filepath.Glob(filepath.Join(f.repo, "sub", ".avi-sync-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retargeted || len(staged) == 0 {
+			return
+		}
+		// 親の .envrc の読み込み先を、公開しようとしている sub/settings に向ける。
+		retargeted = true
+		if err := errors.Join(os.Remove(link), os.Symlink(filepath.Join(root, "sub"), link)); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	pending, err := f.mirror.Apply(ctx, archive)
+	if !retargeted || err != nil || !slices.Equal(pending, []string{"sub/settings"}) {
+		t.Fatalf("retargeted = %v, pending = %v, error = %v", retargeted, pending, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "sub", "settings")); !os.IsNotExist(err) {
+		t.Fatalf("unreviewed direnv dependency appeared on host: %v", err)
+	}
+}
+
+// 作業ツリーの中にある別のリポジトリ（入れ子のチェックアウト）の .envrc も調べる。
+// git ls-files はその中を列挙しない。
+func TestMirrorReviewsEnvrcInNestedCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name, envrc string
+		pending     []string
+	}{
+		{"loads a worktree file through a link", "source_env up/settings\n", []string{"settings"}},
+		{"unknown dependencies", "use flake\n", []string{"settings", "z.txt"}},
+		{"own files only", "source_env ./local\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			f.start()
+			// スナップショットは入れ子のリポジトリを扱わないので、開始後に作る。
+			nested := filepath.Join(f.repo, "nested")
+			if err := os.Mkdir(nested, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := gitOutput(f.ctx, nested, io.Discard, "init", "--quiet", "--template="); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("..", filepath.Join(nested, "up")); err != nil {
+				t.Fatal(err)
+			}
+			writeMirrorFile(t, nested, "local", "# local\n")
+			writeMirrorFile(t, nested, ".envrc", tc.envrc)
+			writeMirrorFile(t, f.vm, "settings", "# proposed\n")
+			writeMirrorFile(t, f.vm, "z.txt", "ordinary\n")
+			f.apply(tc.pending...)
+			if tc.pending != nil {
+				if _, err := os.Lstat(filepath.Join(f.repo, "settings")); !os.IsNotExist(err) {
+					t.Fatalf("unreviewed dependency appeared on host: %v", err)
+				}
 			}
 		})
 	}

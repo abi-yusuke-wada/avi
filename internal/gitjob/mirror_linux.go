@@ -246,7 +246,8 @@ func (m *Mirror) DescribeConflict(name string) string {
 // paths are reported as conflicts instead of being reflected automatically.
 func RequiresHostReview(name string) bool {
 	parts := strings.Split(strings.ToLower(name), "/")
-	for _, dir := range parts[:len(parts)-1] {
+	// 保護するディレクトリの名前そのもの（シンボリックリンクなど）も対象にする。
+	for _, dir := range parts {
 		switch dir {
 		case ".claude", ".codex", ".gemini", ".cursor", ".vscode", ".idea", ".devcontainer", ".direnv", ".husky", ".githooks":
 			return true
@@ -355,6 +356,11 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			host, err := m.observeHost(ctx, root, name)
 			if err != nil {
 				return m.conflicts(), err
+			}
+			if host.kind == '!' && e.version.kind == 0 && plainDirectoryAt(root, name) {
+				// ホストでもファイルを消し、同じ位置を通常のディレクトリにした。
+				// applyFile と同じく、削除は反映済みとする。
+				host = fileVersion{}
 			}
 			if host == e.version {
 				m.record(name, e.version, e.version.kind != 0)
@@ -625,6 +631,19 @@ func hostEntryExists(root *os.File, name string) bool {
 	return err == nil && (info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0)
 }
 
+// plainDirectoryAt reports whether name is a directory in the host worktree
+// that is not a nested checkout, without following symlinks.
+func plainDirectoryAt(root *os.File, name string) bool {
+	parent, err := mirrorParent(root, name, false)
+	if err != nil {
+		return false
+	}
+	if parent != root {
+		defer parent.Close()
+	}
+	return plainDirectory(parent, path.Base(name))
+}
+
 // plainDirectory reports whether name in parent is a directory that is not a
 // nested checkout. It does not follow a symlink.
 func plainDirectory(parent *os.File, name string) bool {
@@ -733,18 +752,19 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if checkDirenv {
-		// 削除はコードを持ち込めないので、.envrc の一覧までは取り直さない。
-		if err := m.verifyDirenv(ctx, root, want.version.kind != 0); err != nil {
-			return err
-		}
-	}
 	// コピーの間に、利用者がこのパスを無視対象にしたかもしれない。最初の判定で
 	// 保留されたはずの更新が手元の版を上書きしないよう、公開の直前に取り直す。
 	if ignored, err := m.ignored(ctx, name); err != nil {
 		return err
 	} else if ignored {
 		return errHostChanged
+	}
+	// direnv の設定の確認は、公開の直前に最後に行う。
+	if checkDirenv {
+		// 削除はコードを持ち込めないので、.envrc の一覧までは取り直さない。
+		if err := m.verifyDirenv(ctx, root, want.version.kind != 0); err != nil {
+			return err
+		}
 	}
 	if base.kind == 0 {
 		if err := os.Link(staged, dest); err != nil {

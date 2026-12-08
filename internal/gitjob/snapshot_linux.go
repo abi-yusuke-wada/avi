@@ -138,7 +138,37 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 			return nil, fmt.Errorf("snapshot %q appeared during the copy: %w", name, errHostChanged)
 		}
 	}
+	if omitNested {
+		// 検証用のスナップショットは、サブモジュールの中を送らない。列挙の後に、
+		// ホストでディレクトリが Gitlink としてステージされたかもしれないので、
+		// 書き込んだパスを今のインデックスと照らし合わせ、配下にあれば列挙からやり直す。
+		gitlinks, err := indexGitlinks(ctx, top, log)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range included {
+			if excludedFromSession(name, gitlinks) {
+				return nil, fmt.Errorf("snapshot %q is now inside a submodule: %w", name, errHostChanged)
+			}
+		}
+	}
 	return included, ctx.Err()
+}
+
+// indexGitlinks returns the gitlinks in the current index.
+func indexGitlinks(ctx context.Context, root string, log io.Writer) ([]string, error) {
+	list, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("list submodules: %w", err)
+	}
+	var gitlinks []string
+	for _, entry := range strings.Split(list, "\x00") {
+		metadata, name, ok := strings.Cut(entry, "\t")
+		if ok && strings.HasPrefix(metadata, "160000 ") {
+			gitlinks = append(gitlinks, name)
+		}
+	}
+	return gitlinks, nil
 }
 
 // snapshotEntryPresent reports whether archiveFile would now find a file or

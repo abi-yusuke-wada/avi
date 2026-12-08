@@ -615,6 +615,7 @@ func TestRequiresHostReview(t *testing.T) {
 	for name, want := range map[string]bool{
 		".envrc": true, "sub/.envrc.local": true, "flake.nix": true, "nix/vm-guest.nix": true, "flake.lock": true,
 		".claude/settings.json": true, ".vscode/tasks.json": true, ".husky/pre-commit": true, ".mcp.json": true,
+		".vscode": true, "sub/.claude": true, ".githooks": true,
 		"main.go": false, "Makefile": false, "docs/claude.md": false, "nixos.txt": false,
 	} {
 		if got := RequiresHostReview(name); got != want {
@@ -793,6 +794,14 @@ func TestRollbackLinkKeepsEditorVersions(t *testing.T) {
 // requireLease は、dir のファイルシステムで読み取りリースを取れなければテストを飛ばす。
 func requireLease(t *testing.T, dir string) {
 	t.Helper()
+	if !leaseAvailable(t, dir) {
+		t.Skip("file leases unavailable")
+	}
+}
+
+// leaseAvailable は、dir のファイルシステムで読み取りリースを取れるかを返す。
+func leaseAvailable(t *testing.T, dir string) bool {
+	t.Helper()
 	writeMirrorFile(t, dir, ".lease-probe", "probe")
 	probe := filepath.Join(dir, ".lease-probe")
 	defer os.Remove(probe)
@@ -801,9 +810,7 @@ func requireLease(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := readLease(f); err != nil {
-		t.Skipf("file leases unavailable: %v", err)
-	}
+	return readLease(f) == nil
 }
 
 // 公開中に親ディレクトリが移動したら、退避先は移動後の場所で伝える。
@@ -898,5 +905,89 @@ func TestMirrorRechecksIgnoreBeforePublishing(t *testing.T) {
 	}
 	if entries["cache.txt"].version.digest != sha256.Sum256([]byte("shared")) {
 		t.Fatalf("verification omits the kept host version: %v", entries)
+	}
+}
+
+// 保護するディレクトリの名前そのものに置くシンボリックリンクも、確認の対象にする。
+func TestMirrorHoldsProtectedDirectoryNames(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "tools/settings.json", "{}\n")
+	f.start()
+	if err := os.Symlink("tools", filepath.Join(f.vm, ".vscode")); err != nil {
+		t.Fatal(err)
+	}
+	f.apply(".vscode")
+	if _, err := os.Lstat(filepath.Join(f.repo, ".vscode")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unreviewed .vscode appeared on host: %v", err)
+	}
+}
+
+// 保護対象のファイルを、ホストと VM の両方で同じディレクトリに置き換えたら、
+// 競合にせず、一致したものとして扱う。
+func TestMirrorConvergedProtectedFileToDirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "config.nix", "old\n")
+	f.start()
+	for _, dir := range []string{f.repo, f.vm} {
+		if err := os.Remove(filepath.Join(dir, "config.nix")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, dir, "config.nix/child", "same\n")
+	}
+	f.apply()
+	checkMirrorFile(t, f.repo, "config.nix/child", "same\n")
+}
+
+// 巻き戻しで表示パスを取り出したら、最初のホストの版ではなく、さらに新しい保存
+// だった。その保存を表示パスに戻し、前の保存は退避先に残す。
+func TestRestoreNewerSaveKeepsNewestSave(t *testing.T) {
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, "held/version", "save two")
+	writeMirrorFile(t, dir, "first", "save one")
+	first, err := os.Lstat(filepath.Join(dir, "first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, dir, "work", "save three")
+	held := func(file string) string { return filepath.Join(dir, "held", file) }
+	err = restoreNewerSave(held("version"), filepath.Join(dir, "work"), held, first, errHostChanged)
+	var kept *retainedError
+	if !errors.Is(err, errHostChanged) || !errors.As(err, &kept) || !strings.Contains(err.Error(), held("version")) {
+		t.Fatalf("restore: %v", err)
+	}
+	checkMirrorFile(t, dir, "work", "save three")
+	checkMirrorFile(t, dir, "held/version", "save two")
+	if _, err := os.Lstat(held("earlier")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restored save also remains in the recovery directory: %v", err)
+	}
+}
+
+// 検証用のスナップショットを作っている間に、ホストでディレクトリが Gitlink と
+// してステージされたら、その配下のファイルは VM に送らない。
+func TestSnapshotWorktreeRechecksNewGitlink(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	writeMirrorFile(t, f.vm, "module/file", "shared\n")
+	f.apply()
+	staged := false
+	ctx := &onFirstRead{Context: f.ctx, run: func() {
+		f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+		staged = true
+	}}
+	archive := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !staged {
+		t.Fatalf("staged = %v, error = %v", staged, err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := entries["module/file"]; ok {
+		t.Fatalf("verification snapshot includes a path inside a new submodule: %v", entries)
 	}
 }

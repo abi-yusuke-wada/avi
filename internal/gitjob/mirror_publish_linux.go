@@ -277,16 +277,8 @@ func rollbackExchange(ctx context.Context, saved, dest string, held func(string)
 	}
 	captured, err := os.Lstat(saved)
 	if err == nil && !sameMovedFile(staged, captured) {
-		// 交換の直前に、エディターが保存し直していた。その保存を表示パスに戻す。
-		// さらに後の保存があれば、上書きせずに両方を残す。
-		visible, statErr := os.Lstat(dest)
-		if statErr != nil || !sameMovedFile(first, visible) {
-			return retained(cause, "newer editor save retained at %q after %v; the destination changed again", held("version"), cause)
-		}
-		if undo := exchangePaths(saved, dest); undo != nil {
-			return retained(cause, "newer editor save retained at %q after %v; restoring it: %v", held("version"), cause, undo)
-		}
-		return retained(cause, "newer editor save restored; earlier host file retained at %q after %v", held("version"), cause)
+		// 交換の直前に、エディターが保存し直していた。
+		return restoreNewerSave(saved, dest, held, first, cause)
 	}
 	if err == nil {
 		err = discardRollback(ctx, saved, staged, digest)
@@ -295,6 +287,42 @@ func rollbackExchange(ctx context.Context, saved, dest string, held func(string)
 		return retained(cause, "additional editor version retained at %q after %v: %v", held("version"), cause, err)
 	}
 	return cause
+}
+
+// restoreNewerSave は、巻き戻しの交換で saved に取り出したエディターの新しい
+// 保存を表示パスに戻し、表示パスに戻った最初のホストの版 first は退避先に残す。
+// 表示パスを直接入れ替えると、その直前の保存をさらに取り出しかねない。そこで
+// 表示パスをまず別名へ移し、実際に取り出した版で判断する。取り出したのが first で
+// なければ、それがいちばん新しい保存なので、表示パスに戻す。
+func restoreNewerSave(saved, dest string, held func(string) string, first fs.FileInfo, cause error) error {
+	earlier := path.Join(path.Dir(saved), "earlier")
+	// 通常ファイルの枠を先に置き、ディレクトリを移し込めないようにする。
+	if err := os.WriteFile(earlier, nil, 0600); err != nil {
+		return retained(cause, "newer editor save retained at %q after %v: %v", held("version"), cause, err)
+	}
+	if err := os.Rename(dest, earlier); err != nil {
+		// 表示パスが消えたか、ディレクトリになった。その状態を保つ。
+		return retained(cause, "newer editor save retained at %q after %v; the destination changed again: %v", held("version"), cause, errors.Join(err, os.Remove(earlier)))
+	}
+	captured, err := os.Lstat(earlier)
+	if err != nil || !sameMovedFile(first, captured) {
+		// さらに新しい保存を取り出した。それを表示パスに戻し、前の保存を残す。
+		if undo := os.Link(earlier, dest); undo != nil {
+			return retained(cause, "newest editor save retained at %q and a previous save at %q after %v: %v", held("earlier"), held("version"), cause, undo)
+		}
+		if err := os.Remove(earlier); err != nil {
+			return retained(cause, "previous editor save retained at %q after %v: %v", held("version"), cause, err)
+		}
+		return retained(cause, "previous editor save retained at %q after %v", held("version"), cause)
+	}
+	if undo := os.Link(saved, dest); undo != nil {
+		// 表示パスに、さらに別の保存が現れた。どちらも上書きしない。
+		return retained(cause, "newer editor save retained at %q and earlier host file at %q after %v: %v", held("version"), held("earlier"), cause, undo)
+	}
+	if err := errors.Join(os.Remove(saved), os.Rename(earlier, saved)); err != nil {
+		return retained(cause, "newer editor save restored; earlier host file retained at %q after %v: %v", held("earlier"), cause, err)
+	}
+	return retained(cause, "newer editor save restored; earlier host file retained at %q after %v", held("version"), cause)
 }
 
 // A user might have opened the briefly visible VM file for an in-place save

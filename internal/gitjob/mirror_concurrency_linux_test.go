@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -68,6 +69,16 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 			}}
 			base := f.mirror.base[name]
 			pending, err := f.mirror.Apply(ctx, archive)
+			var kept *retainedError
+			if action == "replace" && errors.As(err, &kept) && !leaseAvailable(t, f.repo) {
+				// リースを取れない環境では、巻き戻した VM 版を安全に消せないので、
+				// 移動先の退避先に残して知らせる。
+				vm := retainedFiles(t, filepath.Join(f.repo, "moved"), "VM")
+				if len(vm) != 1 || !strings.Contains(err.Error(), vm[0]) {
+					t.Fatalf("retained VM versions %v: %v", vm, err)
+				}
+				err = nil
+			}
 			if !moved || err != nil || !slices.Equal(pending, []string{name}) || f.mirror.base[name] != base {
 				t.Fatalf("parent moved = %v, pending = %v, base changed = %v, error = %v", moved, pending, f.mirror.base[name] != base, err)
 			}
@@ -82,6 +93,22 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 			checkMirrorFile(t, f.repo, name, "editor")
 		})
 	}
+}
+
+// retainedFiles returns the recovery files in dir that contain content.
+func retainedFiles(t *testing.T, dir, content string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, ".avi-held-*", "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matches []string
+	for _, file := range files {
+		if data, err := os.ReadFile(file); err == nil && string(data) == content {
+			matches = append(matches, file)
+		}
+	}
+	return matches
 }
 
 func TestDiscardRollbackPreservesEditorWrites(t *testing.T) {
