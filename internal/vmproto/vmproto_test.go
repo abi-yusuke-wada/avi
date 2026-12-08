@@ -295,6 +295,22 @@ func TestGuestSession(t *testing.T) {
 			}
 		}
 	})
+	t.Run("cancel while sending a snapshot request", func(t *testing.T) {
+		// 要求を送っている途中で中断されても、猶予の間に送り終えて接続を保つ。
+		exportCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		testConn.interruptWrite = func() {
+			stop()
+			time.Sleep(100 * time.Millisecond)
+		}
+		err := client.Snapshot(exportCtx, testSnapshotSink{Writer: io.Discard})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+			t.Fatalf("snapshot canceled while sending the request: %v", err)
+		}
+		if r, err := client.Run(ctx, "true"); err != nil || r.ExitCode != 0 {
+			t.Fatalf("connection after the canceled request: %#v, %v", r, err)
+		}
+	})
 	t.Run("cancel while the guest creates a snapshot", func(t *testing.T) {
 		// 作成中に中断されたワーカーは、本文のないエラー応答を返す。呼び出し側は
 		// それを中断として見分けられ、接続はそのまま使える。
@@ -400,12 +416,14 @@ func TestGuestSession(t *testing.T) {
 
 // 検証のアップロードは、ワーカーがチャンクの一部を受け取った後に1回中断する。
 // 応答の受信は、フレームの一部を読んだ後に1回中断する。interruptSent は、
-// スナップショットの要求を送り終えたところで1回中断する。
+// スナップショットの要求を送り終えたところで1回中断する。interruptWrite は、
+// 次の書き込みの前に1回呼ぶ。
 type interruptingConn struct {
 	net.Conn
-	interrupt     context.CancelFunc
-	interruptRead context.CancelFunc
-	interruptSent context.CancelFunc
+	interrupt      context.CancelFunc
+	interruptRead  context.CancelFunc
+	interruptSent  context.CancelFunc
+	interruptWrite func()
 }
 
 func (c *interruptingConn) Read(data []byte) (int, error) {
@@ -418,6 +436,11 @@ func (c *interruptingConn) Read(data []byte) (int, error) {
 }
 
 func (c *interruptingConn) Write(data []byte) (int, error) {
+	if c.interruptWrite != nil {
+		interrupt := c.interruptWrite
+		c.interruptWrite = nil
+		interrupt()
+	}
 	if c.interruptSent != nil && bytes.HasPrefix(data, []byte(`{"operation":"snapshot"`)) {
 		interrupt := c.interruptSent
 		c.interruptSent = nil
@@ -620,6 +643,8 @@ func TestWorkerKeepsLoadedCheckoutWhenHostCloses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	host, guest := net.Pipe()
+	// 途中で失敗しても、ワーカーが次の要求を待ち続けないよう接続を閉じる。
+	defer host.Close()
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, guest, io.Discard) }()
 	client := NewClient(host)

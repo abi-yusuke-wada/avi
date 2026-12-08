@@ -16,7 +16,7 @@
     - `nix --extra-experimental-features 'nix-command flakes' develop path:./nix`
   - ツールチェーン: `nix/` の flake で管理
   - Avi と VM イメージのビルド: `make build vm`
-  - Avi 自体を対話モードで開発: `avi --flake nix`
+  - Avi 自体を対話モードで開発: `./bin/avi --flake nix`
 - 単発ジョブ（`avi run`）:
   - チェックアウト: 指定コミットをジョブ専用の一時ディレクトリへ
   - Git ディレクトリ: チェックアウトの外に置く

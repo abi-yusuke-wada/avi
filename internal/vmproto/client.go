@@ -181,7 +181,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			return c.finishRun(ctx, receive)
 		}
 		if request.Operation == "run" {
-			if err := c.withDeadline(ctx, send); err != nil {
+			if err := c.sendRequest(ctx, send); err != nil {
 				return err
 			}
 			return c.finishRun(ctx, receive)
@@ -194,7 +194,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 				return receive()
 			})
 		}
-		if err := c.withDeadline(ctx, send); err != nil {
+		if err := c.sendRequest(ctx, send); err != nil {
 			return err
 		}
 		// スナップショットの本文はチャンクで届く。中断されたらワーカーに cancel を
@@ -272,6 +272,15 @@ func (c *Client) useConn(ctx context.Context, operation func() error) error {
 		return c.broken
 	}
 	return err
+}
+
+// sendRequest は、短い要求フレームを送る。送っている途中で中断されても、猶予の
+// 間に送り終えれば接続はそろったままなので、続けて cancel を送れる。猶予の間に
+// 送り終えられなければ、接続を壊れたものとして扱う。
+func (c *Client) sendRequest(ctx context.Context, send func() error) error {
+	return c.commandIO(ctx, func() error {
+		return c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace))
+	}, send)
 }
 
 func (c *Client) withDeadline(ctx context.Context, operation func() error) error {
