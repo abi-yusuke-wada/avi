@@ -21,6 +21,11 @@ import (
 // Mirror keeps the last VM version accepted for each working-tree file.
 // Its caller serializes operations.
 type Mirror struct {
+	// DirenvSearchStop は、作業ツリーの外の .envrc をたどるのをやめるディレクトリ。
+	// このディレクトリとそれより上の .envrc は見ない。空なら / までたどる。
+	// テストが、実行環境の親ディレクトリにある .envrc に左右されないようにする。
+	DirenvSearchStop string
+
 	root      string
 	log       io.Writer
 	excludes  []string
@@ -560,11 +565,21 @@ func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return false, nil
+		// Git は Gitlink そのものを無視対象とは判定しない。セッション中にホストで
+		// ステージされた Gitlink の位置には、VM のファイルを反映しない。
+		gitlink, err := m.indexGitlink(ctx, []string{name})
+		if err == nil && gitlink {
+			err = fmt.Errorf("path is a submodule: %w", errHostChanged)
+		}
+		return false, err
 	}
 	// Git は Gitlink の配下のパスを判定できない。セッション中にホストで
 	// ステージされた Gitlink の配下だけを、反映できないパスとして保留する。
-	if under, gitlinkErr := m.underGitlink(ctx, name); gitlinkErr != nil {
+	var dirs []string
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		dirs = append(dirs, dir)
+	}
+	if under, gitlinkErr := m.indexGitlink(ctx, dirs); gitlinkErr != nil {
 		return false, errors.Join(err, gitlinkErr)
 	} else if under {
 		return false, fmt.Errorf("path is inside a submodule: %w", errHostChanged)
@@ -572,17 +587,16 @@ func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
 	return false, err
 }
 
-// underGitlink reports whether an ancestor of name is a gitlink in the
-// current index.
-func (m *Mirror) underGitlink(ctx context.Context, name string) (bool, error) {
-	args := []string{"ls-files", "--stage", "-z", "--"}
-	dirs := make(map[string]bool)
-	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-		args = append(args, ":(literal,top)"+dir)
-		dirs[dir] = true
-	}
-	if len(dirs) == 0 {
+// indexGitlink reports whether one of names is a gitlink in the current index.
+func (m *Mirror) indexGitlink(ctx context.Context, names []string) (bool, error) {
+	if len(names) == 0 {
 		return false, nil
+	}
+	args := []string{"ls-files", "--stage", "-z", "--"}
+	wanted := make(map[string]bool)
+	for _, name := range names {
+		args = append(args, ":(literal,top)"+name)
+		wanted[name] = true
 	}
 	list, err := gitOutput(ctx, m.root, m.log, args...)
 	if err != nil {
@@ -590,7 +604,7 @@ func (m *Mirror) underGitlink(ctx context.Context, name string) (bool, error) {
 	}
 	for _, entry := range strings.Split(list, "\x00") {
 		metadata, entryName, ok := strings.Cut(entry, "\t")
-		if ok && strings.HasPrefix(metadata, "160000 ") && dirs[entryName] {
+		if ok && strings.HasPrefix(metadata, "160000 ") && wanted[entryName] {
 			return true, nil
 		}
 	}
@@ -720,9 +734,17 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		return err
 	}
 	if checkDirenv {
-		if err := m.review.verify(root); err != nil {
+		// 削除はコードを持ち込めないので、.envrc の一覧までは取り直さない。
+		if err := m.verifyDirenv(ctx, root, want.version.kind != 0); err != nil {
 			return err
 		}
+	}
+	// コピーの間に、利用者がこのパスを無視対象にしたかもしれない。最初の判定で
+	// 保留されたはずの更新が手元の版を上書きしないよう、公開の直前に取り直す。
+	if ignored, err := m.ignored(ctx, name); err != nil {
+		return err
+	} else if ignored {
+		return errHostChanged
 	}
 	if base.kind == 0 {
 		if err := os.Link(staged, dest); err != nil {

@@ -36,6 +36,29 @@ func fixtureGit(t *testing.T, dir string, args ...string) []byte {
 	return out
 }
 
+// isolateGitConfig は、テスト中に gitjob が使う Git 設定を専用のものにする。
+// gitjob は未追跡ファイルの一覧で利用者のグローバル設定を尊重するので、開発者の
+// core.excludesFile がテストのファイルを無視しないよう、空の除外ファイルを指す。
+func isolateGitConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	excludes := filepath.Join(dir, "ignore")
+	config := filepath.Join(dir, "config")
+	if err := os.WriteFile(excludes, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("[core]\n\texcludesFile = "+excludes+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+}
+
+// gitTopLevel は、dir のリポジトリの最上位ディレクトリを、Git が返す形で返す。
+func gitTopLevel(t *testing.T, dir string) string {
+	t.Helper()
+	return strings.TrimSpace(string(fixtureGit(t, dir, "rev-parse", "--show-toplevel")))
+}
+
 type deadlineTestGuest struct {
 	worktreeTestGuest
 	cancel context.CancelFunc
@@ -71,6 +94,7 @@ func TestLiveWorktreePublishesAfterCommandBudgetEnds(t *testing.T) {
 }
 
 func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
+	isolateGitConfig(t)
 	ctx := context.Background()
 	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
 	fixtureGit(t, host, "init", "--quiet", "--template=")
@@ -116,6 +140,8 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// テストのリポジトリより上にある .envrc は見ない。
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
 	vm := filepath.Join(scratch, "vm")
 	if _, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard); err != nil {
 		t.Fatal(err)
@@ -210,6 +236,7 @@ func (g worktreeTestGuest) Verify(_ context.Context, archive, cmd string) (vmpro
 // The editor changes the production file while Claude writes a test. The test
 // must appear immediately, and verification must use the editor's version.
 func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
+	isolateGitConfig(t)
 	ctx := context.Background()
 	root, tmp := t.TempDir(), t.TempDir()
 	scratch, out := filepath.Join(root, "scratch"), filepath.Join(root, "output")
@@ -237,6 +264,8 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// テストのリポジトリより上にある .envrc は見ない。
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, root))
 	vm := filepath.Join(tmp, "vm")
 	if _, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard); err != nil {
 		t.Fatal(err)

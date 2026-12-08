@@ -53,6 +53,8 @@ func (f *mirrorFixture) start() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	// テストごとのディレクトリより上にある .envrc は見ない。
+	f.mirror.DirenvSearchStop = filepath.Dir(filepath.Dir(f.git("rev-parse", "--show-toplevel")))
 }
 
 func (f *mirrorFixture) snapshot() string {
@@ -357,7 +359,7 @@ func TestRollbackRestoresNewerEditorSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = rollbackExchange(context.Background(), saved, dest, saved, staged, first, sha256.Sum256([]byte("VM")), errHostChanged)
+	err = rollbackExchange(context.Background(), saved, dest, func(string) string { return saved }, staged, first, sha256.Sum256([]byte("VM")), errHostChanged)
 	if !errors.Is(err, errHostChanged) || !strings.Contains(err.Error(), "retained at") {
 		t.Fatalf("rollback: %v", err)
 	}
@@ -711,5 +713,190 @@ func TestConflictDiffQuotesSymlinkTargets(t *testing.T) {
 	}
 	if strings.Contains(diff.String(), oldTarget) || strings.Contains(diff.String(), newTarget) {
 		t.Fatalf("unescaped link target in %s", &diff)
+	}
+}
+
+// 交換を使えないときの巻き戻しは、公開先を直接消さない。取り出した版が
+// エディターの保存なら戻し、書き込み中かもしれない VM 版は残す。
+func TestRollbackLinkKeepsEditorVersions(t *testing.T) {
+	setup := func(t *testing.T) (dir, dest string, held func(string) string, rollback func() error) {
+		dir = t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "held"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, dir, "held/version", "host")
+		writeMirrorFile(t, dir, "work", "VM")
+		dest = filepath.Join(dir, "work")
+		staged, err := os.Lstat(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = func(file string) string { return filepath.Join(dir, "held", file) }
+		rollback = func() error {
+			return rollbackLink(context.Background(), held("vm"), held("version"), dest, held, staged, sha256.Sum256([]byte("VM")), errHostChanged)
+		}
+		return dir, dest, held, rollback
+	}
+	t.Run("newer save renamed into place", func(t *testing.T) {
+		dir, dest, held, rollback := setup(t)
+		writeMirrorFile(t, dir, "new", "editor")
+		if err := os.Rename(filepath.Join(dir, "new"), dest); err != nil {
+			t.Fatal(err)
+		}
+		err := rollback()
+		var kept *retainedError
+		if !errors.Is(err, errHostChanged) || !errors.As(err, &kept) || !strings.Contains(err.Error(), held("version")) {
+			t.Fatalf("rollback: %v", err)
+		}
+		checkMirrorFile(t, dir, "work", "editor")
+		checkMirrorFile(t, dir, "held/version", "host")
+		if _, err := os.Lstat(held("vm")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("restored save also remains in the recovery directory: %v", err)
+		}
+	})
+	t.Run("VM version open for writing", func(t *testing.T) {
+		dir, dest, held, rollback := setup(t)
+		writer, err := os.OpenFile(dest, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		err = rollback()
+		if !errors.Is(err, errHostChanged) || !strings.Contains(err.Error(), held("vm")) {
+			t.Fatalf("rollback: %v", err)
+		}
+		checkMirrorFile(t, dir, "work", "host")
+		// 巻き戻しの後に書き込まれた内容も、退避先から取り出せる。
+		if _, err := writer.WriteString("editor"); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkMirrorFile(t, dir, "held/vm", "editor")
+	})
+	t.Run("unchanged VM version", func(t *testing.T) {
+		dir, _, held, rollback := setup(t)
+		requireLease(t, dir)
+		if err := rollback(); err != errHostChanged {
+			t.Fatalf("rollback: %v", err)
+		}
+		checkMirrorFile(t, dir, "work", "host")
+		for _, file := range []string{"vm", "version"} {
+			if _, err := os.Lstat(held(file)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s remains after a clean rollback: %v", file, err)
+			}
+		}
+	})
+}
+
+// requireLease は、dir のファイルシステムで読み取りリースを取れなければテストを飛ばす。
+func requireLease(t *testing.T, dir string) {
+	t.Helper()
+	writeMirrorFile(t, dir, ".lease-probe", "probe")
+	probe := filepath.Join(dir, ".lease-probe")
+	defer os.Remove(probe)
+	f, err := os.Open(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := readLease(f); err != nil {
+		t.Skipf("file leases unavailable: %v", err)
+	}
+}
+
+// 公開中に親ディレクトリが移動したら、退避先は移動後の場所で伝える。
+func TestPublishReportsHeldFileAfterParentMoves(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, root, "dir/work", "before")
+	writeMirrorFile(t, root, "staged", "VM")
+	parent, err := os.Open(filepath.Join(root, "dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	dest := fmt.Sprintf("/proc/self/fd/%d/work", parent.Fd())
+	checked := checkedPublishFile(t, dest)
+	confirm := func() error {
+		if err := os.Rename(filepath.Join(root, "dir"), filepath.Join(root, "moved")); err != nil {
+			t.Fatal(err)
+		}
+		// 移動先で、エディターが保存し直す。
+		writeMirrorFile(t, root, "moved/new", "editor")
+		if err := os.Rename(filepath.Join(root, "moved", "new"), filepath.Join(root, "moved", "work")); err != nil {
+			t.Fatal(err)
+		}
+		return errHostChanged
+	}
+	err = publishExisting(context.Background(), dest, filepath.Join(root, "dir"), checked, filepath.Join(root, "staged"), sha256.Sum256([]byte("VM")), confirm, io.Discard)
+	held, globErr := filepath.Glob(filepath.Join(root, "moved", ".avi-held-*", "version"))
+	if !errors.Is(err, errHostChanged) || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+		t.Fatalf("expected the moved recovery path: %v, files %v, glob error %v", err, held, globErr)
+	}
+	checkMirrorFile(t, filepath.Dir(held[0]), "version", "before")
+	checkMirrorFile(t, root, "moved/work", "editor")
+}
+
+// ホストで Gitlink としてステージされたパスそのものにも、VM のファイルを置かない。
+func TestMirrorHoldsNewGitlinkPath(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	writeMirrorFile(t, f.vm, "module", "VM")
+	writeMirrorFile(t, f.vm, "z.txt", "later")
+	f.apply("module")
+	if _, err := os.Lstat(filepath.Join(f.repo, "module")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("VM file placed at a submodule path: %v", err)
+	}
+	checkMirrorFile(t, f.repo, "z.txt", "later")
+}
+
+// ステージへのコピー中に無視対象になったパスは、公開せずに保留する。ホストの
+// 版を選んでも、共有していたファイルは検証に含める。
+func TestMirrorRechecksIgnoreBeforePublishing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "cache.txt", "shared")
+	f.start()
+	writeMirrorFile(t, f.vm, "cache.txt", "VM")
+	archive := f.snapshot()
+	ignored := false
+	ctx := publicationContext{f.ctx, func() {
+		staged, err := filepath.Glob(filepath.Join(f.repo, ".avi-sync-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ignored || len(staged) == 0 {
+			return
+		}
+		ignored = true
+		writeMirrorFile(t, f.repo, ".git/info/exclude", "cache.txt\n")
+	}}
+	pending, err := f.mirror.Apply(ctx, archive)
+	if !ignored || err != nil || !slices.Equal(pending, []string{"cache.txt"}) {
+		t.Fatalf("ignored = %v, pending = %v, error = %v", ignored, pending, err)
+	}
+	checkMirrorFile(t, f.repo, "cache.txt", "shared")
+	if _, err := f.mirror.Resolve(f.ctx, archive, "cache.txt", true); err != nil {
+		t.Fatal(err)
+	}
+	verified := filepath.Join(f.scratch, "verify.tar")
+	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries["cache.txt"].version.digest != sha256.Sum256([]byte("shared")) {
+		t.Fatalf("verification omits the kept host version: %v", entries)
 	}
 }

@@ -3,6 +3,7 @@ package gitjob
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,6 +85,22 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 }
 
 func TestDiscardRollbackPreservesEditorWrites(t *testing.T) {
+	// リースを取れないと、discardRollback は内容を比べる前に失敗する。その
+	// 環境では、下の検査がハッシュの照合を確かめたことにならない。
+	requireLease(t, t.TempDir())
+	// 対照: 書き換えられていない版は消せる。
+	control := t.TempDir()
+	writeMirrorFile(t, control, "version", "staged")
+	unchanged, err := os.Lstat(filepath.Join(control, "version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := discardRollback(context.Background(), filepath.Join(control, "version"), unchanged, sha256.Sum256([]byte("staged"))); err != nil {
+		t.Fatalf("discard an unchanged version: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(control, "version")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unchanged version remains: %v", err)
+	}
 	for _, open := range []bool{true, false} {
 		dir := t.TempDir()
 		saved := filepath.Join(dir, "version")

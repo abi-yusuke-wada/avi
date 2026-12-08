@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,59 @@ func TestMirrorRechecksDirenvConfigurationBeforePublishing(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(f.repo, "settings")); !os.IsNotExist(err) {
 		t.Fatalf("unreviewed direnv dependency appeared on host: %v", err)
+	}
+}
+
+// ポリシーを作った後にホストで増えた .envrc も、公開の直前に見つける。
+func TestMirrorDetectsNewEnvrcBeforePublishing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "sub/other", "unchanged\n")
+	f.start()
+	writeMirrorFile(t, f.vm, "sub/settings", "# proposed\n")
+	archive := f.snapshot()
+	added := false
+	ctx := publicationContext{f.ctx, func() {
+		staged, err := filepath.Glob(filepath.Join(f.repo, "sub", ".avi-sync-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if added || len(staged) == 0 {
+			return
+		}
+		// 一覧を取った後、settings を公開する前に、それを読み込む .envrc が増える。
+		added = true
+		writeMirrorFile(t, f.repo, "sub/.envrc", "source_env settings\n")
+	}}
+	pending, err := f.mirror.Apply(ctx, archive)
+	if !added || err != nil || !slices.Equal(pending, []string{"sub/settings"}) {
+		t.Fatalf("added = %v, pending = %v, error = %v", added, pending, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "sub", "settings")); !os.IsNotExist(err) {
+		t.Fatalf("unreviewed direnv dependency appeared on host: %v", err)
+	}
+}
+
+// 作業ツリーの外にある親ディレクトリの .envrc が読み込むファイルも確認する。
+func TestMirrorFollowsParentEnvrc(t *testing.T) {
+	for _, tc := range []struct {
+		name, envrc string
+		pending     []string
+	}{
+		{"literal source", "source_env %s/settings\n", []string{"settings"}},
+		{"unknown dependencies", "use flake\n", []string{"settings", "z.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			root := f.git("rev-parse", "--show-toplevel")
+			envrc := strings.ReplaceAll(tc.envrc, "%s", filepath.Base(root))
+			writeMirrorFile(t, filepath.Dir(root), ".envrc", envrc)
+			f.start()
+			writeMirrorFile(t, f.vm, "settings", "# proposed\n")
+			writeMirrorFile(t, f.vm, "z.txt", "ordinary\n")
+			f.apply(tc.pending...)
+			if _, err := os.Lstat(filepath.Join(f.repo, "settings")); !os.IsNotExist(err) {
+				t.Fatalf("unreviewed dependency of the parent .envrc appeared on host: %v", err)
+			}
+		})
 	}
 }
