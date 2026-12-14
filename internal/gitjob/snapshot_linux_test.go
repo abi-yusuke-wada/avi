@@ -136,7 +136,7 @@ func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 	writeMirrorFile(t, f.repo, "private-cache", "local")
 	writeMirrorFile(t, f.vm, "private-cache", "guest")
 	archive := f.apply("private-cache")
-	if _, err := f.mirror.Resolve(f.ctx, archive, "private-cache", true); err != nil {
+	if _, _, err := f.mirror.Resolve(f.ctx, archive, "private-cache", true); err != nil {
 		t.Fatal(err)
 	}
 	verified := filepath.Join(f.scratch, "verify.tar")
@@ -374,5 +374,48 @@ func TestExtractSnapshotRejectsEscapes(t *testing.T) {
 				t.Fatalf("accepted unsafe archive entry %+v", header)
 			}
 		})
+	}
+}
+
+// Avi が作業ツリーに残した一時ファイルと退避先はスナップショットに入れないが、
+// 同じ接頭辞を持つ利用者のファイルは入れる。
+func TestSnapshotOmitsOnlyAviScratchFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, ".avi-sync-config", "settings\n")
+	writeMirrorFile(t, dir, ".avi-held-backup/notes", "notes\n")
+	writeMirrorFile(t, dir, ".avi-sync-1234567", "staged\n")
+	writeMirrorFile(t, dir, "sub/.avi-sync-0123456789abcdef0123456789abcdef", "staged link\n")
+	writeMirrorFile(t, dir, ".avi-held-98765/version", "held\n")
+	if _, err := gitOutput(ctx, dir, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gitOutput(ctx, dir, io.Discard, "add", ".avi-sync-config"); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := Snapshot(ctx, dir, archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var names []string
+	r := tar.NewReader(f)
+	for {
+		h, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, h.Name)
+	}
+	want := []string{".avi-held-backup/notes", ".avi-sync-config"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("snapshot entries %q, want %q", names, want)
 	}
 }

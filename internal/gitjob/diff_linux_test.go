@@ -18,6 +18,8 @@ func TestDiffKeepingSkipsSharedFileChangedBeforeAdd(t *testing.T) {
 	for _, tc := range []struct{ name, change string }{
 		{"removed", `rm -f "$AVI_TEST_TARGET"`},
 		{"replaced with a directory", `rm -f "$AVI_TEST_TARGET" && mkdir "$AVI_TEST_TARGET" && echo private > "$AVI_TEST_TARGET/secret.cache"`},
+		// update-index は入れ子のチェックアウトを Gitlink として加えて成功する。
+		{"replaced with a nested checkout", `(unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE; rm -f "$AVI_TEST_TARGET" && "$AVI_TEST_GIT" init -q "$AVI_TEST_TARGET" && "$AVI_TEST_GIT" -C "$AVI_TEST_TARGET" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m nested)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -57,6 +59,7 @@ func TestDiffKeepingSkipsSharedFileChangedBeforeAdd(t *testing.T) {
 			t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("AVI_TEST_MARKER", marker)
 			t.Setenv("AVI_TEST_TARGET", filepath.Join(workdir, "a.cache"))
+			t.Setenv("AVI_TEST_GIT", realGit)
 
 			var patch bytes.Buffer
 			if err := DiffKeeping(ctx, workdir, "", commit, []string{"a.cache", "b.cache"}, &patch, &log); err != nil {
@@ -65,7 +68,7 @@ func TestDiffKeepingSkipsSharedFileChangedBeforeAdd(t *testing.T) {
 			if _, err := os.Stat(marker); err != nil {
 				t.Fatalf("the shared file was not changed before the index update: %v", err)
 			}
-			if !strings.Contains(patch.String(), "+kept\n") || strings.Contains(patch.String(), "a.cache") {
+			if !strings.Contains(patch.String(), "+kept\n") || strings.Contains(patch.String(), "a.cache") || strings.Contains(patch.String(), "160000") {
 				t.Fatalf("unexpected patch:\n%s", &patch)
 			}
 		})

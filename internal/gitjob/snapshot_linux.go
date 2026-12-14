@@ -29,6 +29,9 @@ func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer, exclu
 // SnapshotWorktree includes files shared during this session even if they
 // became ignored since publication. It reads the current host versions.
 func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error {
+	if err := m.refreshGitDirs(ctx); err != nil {
+		return err
+	}
 	paths := make([]string, 0, len(m.published))
 	for name := range m.published {
 		paths = append(paths, name)
@@ -110,10 +113,11 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	included = names[:0]
 	archived := make(map[string]bool, len(names))
 	versions := make(map[string]fs.FileInfo, len(names))
-	var absent []string
+	var absent, nested []string
 	for _, name := range names {
 		version, err := archiveFile(ctx, writer, root, name)
 		if omitNested && errors.Is(err, errNestedCheckout) {
+			nested = append(nested, name)
 			continue
 		}
 		if err != nil {
@@ -152,6 +156,19 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		if present {
 			return nil, fmt.Errorf("snapshot %q appeared during the copy: %w", name, errHostChanged)
 		}
+	}
+	// 入れ子のチェックアウトの中として省いたパスも、その境界が今も残っているかを
+	// 確かめる。コピーの間だけ .git があったなら、省いたファイルは作業ツリーの
+	// ものなので、列挙からやり直す。
+	for _, name := range nested {
+		parent, err := openSnapshotParent(root, name)
+		if errors.Is(err, errNestedCheckout) {
+			continue
+		}
+		if err == nil && parent != root {
+			parent.Close()
+		}
+		return nil, fmt.Errorf("snapshot %q left a nested checkout during the copy: %w", name, errHostChanged)
 	}
 	return included, ctx.Err()
 }
@@ -615,8 +632,7 @@ func excludedSnapshotPath(name string) bool {
 			return true
 		}
 		if strings.HasPrefix(part, ".env.") || strings.HasSuffix(part, ".env") || strings.HasSuffix(part, ".key") ||
-			strings.HasPrefix(part, ".avi-held-") || strings.HasPrefix(part, ".avi-sync-") ||
-			strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") {
+			aviScratchName(part) || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") {
 			return true
 		}
 	}
@@ -624,6 +640,18 @@ func excludedSnapshotPath(name string) bool {
 	return len(parts) > 1 && ((base == "auth.json" && parts[len(parts)-2] == ".codex") ||
 		(base == "config.json" && parts[len(parts)-2] == ".docker") ||
 		(base == "hosts.yml" && parts[len(parts)-2] == "gh"))
+}
+
+// aviScratchName は、Avi が作業ツリーに作る一時ファイルや退避先の名前かを返す。
+// os.CreateTemp と os.MkdirTemp は10進数を、シンボリックリンクの一時名は16進数を
+// 付ける。同じ接頭辞でも、利用者のファイル（.avi-sync-config など）は除かない。
+func aviScratchName(part string) bool {
+	for _, prefix := range []string{".avi-sync-", ".avi-held-"} {
+		if rest, ok := strings.CutPrefix(part, prefix); ok && rest != "" && strings.Trim(rest, "0123456789abcdef") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 type snapshotReader struct {

@@ -136,7 +136,7 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{}, err
 	}
 	defer os.Remove(archive)
-	pending, resolveErr := w.mirror.Resolve(ctx, archive, path, keepHost)
+	pending, notice, resolveErr := w.mirror.Resolve(ctx, archive, path, keepHost)
 	review, reviewErr := w.conflictReview(ctx, archive, pending)
 	if errors.Is(reviewErr, gitjob.ErrReviewChanged) {
 		// Resolve checked one path. A different pending file may also have
@@ -147,6 +147,10 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{Output: review}, errors.Join(resolveErr, reviewErr)
 	}
 	message := fmt.Sprintf("Resolved %q.", path)
+	if notice != "" {
+		// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
+		message += " Note: " + notice + "."
+	}
 	if review != "" {
 		message += " " + review
 	}

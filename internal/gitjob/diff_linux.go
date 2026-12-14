@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 )
 
@@ -47,7 +48,10 @@ func forceAdd(ctx context.Context, workdir string, env, names []string, log io.W
 		// ディレクトリもたどらないので、一覧のパスだけを加える。パスが多くても
 		// コマンドラインの上限にかからないよう、標準入力で渡す。
 		err = runGitInput(ctx, workdir, env, &list, log, log, "update-index", "--add", "-z", "--stdin")
-		if err == nil || ctx.Err() != nil || attempt == forceAddAttempts {
+		if err == nil {
+			return dropGitlinks(ctx, workdir, env, listed, log)
+		}
+		if ctx.Err() != nil || attempt == forceAddAttempts {
 			return err
 		}
 		// 一覧を作った後に、VM のプロセスがファイルを消すか、ディレクトリに
@@ -62,6 +66,32 @@ func forceAdd(ctx context.Context, workdir string, env, names []string, log io.W
 			return err
 		}
 	}
+}
+
+// dropGitlinks は、確かめた後に入れ子のチェックアウトに置き換わったため、
+// update-index が Gitlink として加えた共有済みのパスを、一時インデックスから外す。
+// そのパスに共有したファイルはもうないので、パッチには入れない。
+func dropGitlinks(ctx context.Context, workdir string, env, listed []string, log io.Writer) error {
+	var entries bytes.Buffer
+	if err := runGit(ctx, workdir, env, &entries, log, "ls-files", "--stage", "-z"); err != nil {
+		return err
+	}
+	shared := make(map[string]bool, len(listed))
+	for _, name := range listed {
+		shared[name] = true
+	}
+	var drop bytes.Buffer
+	for _, entry := range strings.Split(strings.TrimSuffix(entries.String(), "\x00"), "\x00") {
+		metadata, name, ok := strings.Cut(entry, "\t")
+		if ok && shared[name] && strings.HasPrefix(metadata, "160000 ") {
+			drop.WriteString(name)
+			drop.WriteByte(0)
+		}
+	}
+	if drop.Len() == 0 {
+		return nil
+	}
+	return runGitInput(ctx, workdir, env, &drop, log, log, "update-index", "--force-remove", "-z", "--stdin")
 }
 
 // forceAddAttempts は、共有済みのファイルが消えたときに git add をやり直す回数の上限。

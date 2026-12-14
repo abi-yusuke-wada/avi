@@ -495,12 +495,14 @@ const syncGrace = time.Second
 // 応答を遅らせてホストとの接続を失わないようにする。書き出しはその後も続く。
 // ディスクが止まっても書き出しが積み重ならないよう、同時に行うのは1件だけにする。
 func (g *guest) syncCheckout(ctx context.Context) bool {
-	wait := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		wait, cancel = context.WithTimeout(context.WithoutCancel(ctx), syncGrace)
-		defer cancel()
-	}
+	// 期限か取り消しが来たら、待ち始める前でも待っている途中でも、そこから
+	// syncGrace だけ待つ。猶予は、前の書き出しとこの書き出しを合わせて1回だけ。
+	wait, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	stopGrace := context.AfterFunc(ctx, func() {
+		time.AfterFunc(syncGrace, cancel)
+	})
+	defer stopGrace()
 	// 前のコマンドの書き出しが残っていれば、終わるのを待つ。それはこのコマンドの
 	// 編集より前に始まったので、終わってもこのコマンドの編集を書き出したとは
 	// 限らない。この後に始める書き出しの完了だけを確かめる。

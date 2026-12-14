@@ -409,9 +409,16 @@ func startSnapshotSave(ctx context.Context, w io.Writer, closeDest func() error)
 	return s
 }
 
-// Write は、保存する goroutine が受け取るまで待つ。保存を打ち切った後や、
-// 出力先への書き込みが失敗した後は、すぐにエラーを返す。
+// saveStallTimeout は、出力先が本文を受け取らないまま待つ時間の上限。過ぎたら
+// 保存を打ち切り、残りの本文は読み捨てる。接続は読み続けるので、出力先が
+// 止まっても VM の切断を検出でき、ほかの操作を待たせ続けない。
+var saveStallTimeout = 30 * time.Second
+
+// Write は、保存する goroutine が受け取るまで、saveStallTimeout を上限に待つ。
+// 保存を打ち切った後や、出力先への書き込みが失敗した後は、すぐにエラーを返す。
 func (s *snapshotSave) Write(data []byte) (int, error) {
+	stall := time.AfterFunc(saveStallTimeout, s.abandon)
+	defer stall.Stop()
 	return s.pw.Write(data)
 }
 
@@ -435,15 +442,20 @@ func (s *snapshotSave) cancel() {
 const saveCloseGrace = time.Second
 
 // finish は、本文の終わりを伝え、書き込みと close の完了を待つ。要求が取り消されるか
-// 期限を過ぎたら、出力先を閉じ終えるのを saveCloseGrace だけ待ち、終わらなければ
+// 期限を過ぎたら、または saveStallTimeout の間に終わらなければ、保存を打ち切る。
+// その後は出力先を閉じ終えるのを saveCloseGrace だけ待ち、終わらなければ
 // errSaveStopped を返す。
 func (s *snapshotSave) finish() error {
 	defer s.stop()
 	s.pw.Close()
+	stall := time.NewTimer(saveStallTimeout)
+	defer stall.Stop()
 	select {
 	case r := <-s.done:
 		return errors.Join(r.copy, r.close)
 	case <-s.stopped:
+	case <-stall.C:
+		s.abandon()
 	}
 	timer := time.NewTimer(saveCloseGrace)
 	defer timer.Stop()

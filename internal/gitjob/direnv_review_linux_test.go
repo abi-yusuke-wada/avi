@@ -407,6 +407,26 @@ func TestEnvrcScanRejectsDirectoryReplacedBeforeReread(t *testing.T) {
 	}
 }
 
+// 成果物の保存先を作業ツリーの中にしても、そこに置いた .envrc は direnv の探索に
+// 入れる。その依存先はたどらないので、VM の変更をすべて確認させる。
+func TestMirrorReviewsAllForEnvrcInOutputDirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".gitignore", "out/\n")
+	writeMirrorFile(t, f.repo, "settings", "# original\n")
+	writeMirrorFile(t, f.repo, "out/run.log", "")
+	f.start()
+	var err error
+	f.mirror, err = NewMirror(f.ctx, f.repo, f.baseline, io.Discard, filepath.Join(f.repo, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mirror.DirenvSearchStop = filepath.Dir(filepath.Dir(f.git("rev-parse", "--show-toplevel")))
+	writeMirrorFile(t, f.repo, "out/.envrc", "source_env ../settings\n")
+	writeMirrorFile(t, f.vm, "settings", "# proposed\n")
+	f.apply("settings")
+	checkMirrorFile(t, f.repo, "settings", "# original\n")
+}
+
 // 再検査で、消えたとは言えないエラーが出たディレクトリは、記録を消さずに読めない
 // ものとして扱う。公開の前の確認は、作業ツリーを走査し直したポリシーを求める。
 func TestEnvrcScanKeepsDirectoryWithUncertainError(t *testing.T) {

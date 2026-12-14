@@ -200,7 +200,9 @@ func (m *Mirror) scanDir(ctx context.Context, s *envrcScan, dir string) ([]strin
 	var subdirs []string
 	for _, entry := range entries {
 		name := path.Join(dir, entry.Name())
-		if excludedFromSession(name, m.excludes) {
+		// 同期から外した成果物の保存先なども、手元の direnv は読む。そこにある
+		// .envrc は依存先をたどれないので、見つけたら全件を確認させる。
+		if excludedFromSession(name, m.gitDirs) {
 			continue
 		}
 		if entry.IsDir() {

@@ -174,7 +174,11 @@ func reviewText(ctx context.Context, name string) (bool, error) {
 		case '\n', '\t':
 		case '\r':
 			// A CRLF is a normal line ending; a bare CR rewrites a terminal line.
-			next, _ := r.Peek(1)
+			// 次のバイトを読めなければ、比較できなかったとして返す。
+			next, err := r.Peek(1)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return false, err
+			}
 			if len(next) == 0 || next[0] != '\n' {
 				return false, nil
 			}

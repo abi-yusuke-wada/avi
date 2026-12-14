@@ -26,9 +26,12 @@ type Mirror struct {
 	// テストが、実行環境の親ディレクトリにある .envrc に左右されないようにする。
 	DirenvSearchStop string
 
-	root      string
-	log       io.Writer
-	excludes  []string
+	root     string
+	log      io.Writer
+	excludes []string
+	// gitDirs は、excludes のうち Git の管理ディレクトリ。direnv の設定の探索は、
+	// 成果物の保存先などには入り、管理ディレクトリには入らない。
+	gitDirs   []string
 	base      map[string]fileVersion
 	published map[string]bool // Paths shared with the host, including untracked files later ignored.
 	pending   map[string]mirrorConflict
@@ -54,10 +57,15 @@ func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	excludes, err := repositoryExclusions(ctx, root, log, reservedDirs)
+	gitDirs, err := gitDirExclusions(ctx, root, log)
 	if err != nil {
 		return nil, err
 	}
+	excludes, err := snapshotExclusions(root, reservedDirs)
+	if err != nil {
+		return nil, err
+	}
+	excludes = append(excludes, gitDirs...)
 	archive, err := os.Open(baselineArchive)
 	if err != nil {
 		return nil, err
@@ -73,14 +81,24 @@ func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, 
 		base[name] = entry.version
 		published[name] = true
 	}
-	return &Mirror{root: root, log: log, excludes: excludes, base: base, published: published, pending: make(map[string]mirrorConflict)}, nil
+	return &Mirror{root: root, log: log, excludes: excludes, gitDirs: gitDirs, base: base, published: published, pending: make(map[string]mirrorConflict)}, nil
 }
 
 // A worktree's Git directory and its shared object/config directory can live
 // inside the worktree under ordinary names. Exclude both from either side of
 // a sync, including paths selected by a previous snapshot.
 func repositoryExclusions(ctx context.Context, root string, log io.Writer, reserved []string) ([]string, error) {
-	dirs := append([]string(nil), reserved...)
+	gitDirs, err := gitDirExclusions(ctx, root, log)
+	if err != nil {
+		return nil, err
+	}
+	excludes, err := snapshotExclusions(root, reserved)
+	return append(excludes, gitDirs...), err
+}
+
+// gitDirExclusions は、作業ツリーの中にある Git の管理ディレクトリを返す。
+func gitDirExclusions(ctx context.Context, root string, log io.Writer) ([]string, error) {
+	var dirs []string
 	for _, option := range []string{"--git-dir", "--git-common-dir"} {
 		dir, err := gitOutput(ctx, root, log, "rev-parse", "--path-format=absolute", option)
 		if err != nil {
@@ -89,6 +107,23 @@ func repositoryExclusions(ctx context.Context, root string, log io.Writer, reser
 		dirs = append(dirs, dir)
 	}
 	return snapshotExclusions(root, dirs)
+}
+
+// refreshGitDirs は、Git の管理ディレクトリの今の場所を除外に加える。セッション
+// 中に作業ツリーの中の別の名前へ移されても、その中身を VM に送らず、VM の版も
+// 反映しない。前の場所も除外のまま残す。
+func (m *Mirror) refreshGitDirs(ctx context.Context) error {
+	current, err := gitDirExclusions(ctx, m.root, m.log)
+	if err != nil {
+		return err
+	}
+	for _, dir := range current {
+		if !excludedFromSession(dir, m.excludes) {
+			m.excludes = append(m.excludes, dir)
+			m.gitDirs = append(m.gitDirs, dir)
+		}
+	}
+	return nil
 }
 
 // readMirrorArchive validates the complete input before any worktree changes.
@@ -191,14 +226,17 @@ func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[
 // Apply installs completed VM changes in the host worktree without writing to
 // the Git index. A path with an overlapping local edit remains pending.
 func (m *Mirror) Apply(ctx context.Context, archive string) ([]string, error) {
-	return m.reconcile(ctx, archive, "", false)
+	conflicts, _, err := m.reconcile(ctx, archive, "", false)
+	return conflicts, err
 }
 
 // Resolve accepts a user decision for the exact host and VM versions observed
 // at the last conflict. Keep-host consumes only this VM change.
-func (m *Mirror) Resolve(ctx context.Context, archive, name string, keepHost bool) ([]string, error) {
+// VM の版を反映できたうえで知らせること（退避した版の場所など）は、notice に
+// 返す。その場合 err は nil で、選んだパスはもう保留されていない。
+func (m *Mirror) Resolve(ctx context.Context, archive, name string, keepHost bool) (pending []string, notice string, err error) {
 	if _, ok := m.pending[name]; !ok {
-		return m.conflicts(), fmt.Errorf("no pending conflict for %q", name)
+		return m.conflicts(), "", fmt.Errorf("no pending conflict for %q", name)
 	}
 	return m.reconcile(ctx, archive, name, keepHost)
 }
@@ -280,44 +318,49 @@ func (m *Mirror) record(name string, version fileVersion, published bool) {
 	}
 }
 
-func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepHost bool) (_ []string, err error) {
+func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepHost bool) (_ []string, notice string, err error) {
 	// 競合として保留したうえで、退避先に残したホストの版を利用者に伝える。
 	var retained []error
 	defer func() { err = errors.Join(err, errors.Join(retained...)) }()
+	if err := m.refreshGitDirs(ctx); err != nil {
+		return m.conflicts(), "", err
+	}
 	contents, err := os.Open(archive)
 	if err != nil {
-		return m.conflicts(), err
+		return m.conflicts(), "", err
 	}
 	defer contents.Close()
 	want, err := readMirrorArchive(ctx, contents, m.excludes)
 	if err != nil {
-		return m.conflicts(), err
+		return m.conflicts(), "", err
 	}
 	root, err := os.Open(m.root)
 	if err != nil {
-		return m.conflicts(), err
+		return m.conflicts(), "", err
 	}
 	defer root.Close()
 	if resolving != "" {
 		guest := want[resolving]
 		host, err := m.observeHost(ctx, root, resolving)
 		if err != nil {
-			return m.conflicts(), err
+			return m.conflicts(), "", err
 		}
 		current := mirrorConflict{host, guest.version}
 		if current != m.pending[resolving] {
 			m.pending[resolving] = current
-			return m.conflicts(), fmt.Errorf("%q changed since the conflict was reported; review it again", resolving)
+			return m.conflicts(), "", fmt.Errorf("%q changed since the conflict was reported; review it again", resolving)
 		}
+		var reflected string
 		if !keepHost {
 			err := m.applyFile(ctx, root, resolving, host, guest, contents, false)
-			var notice *publishedNotice
-			if errors.As(err, &notice) {
-				retained = append(retained, fmt.Errorf("resolve %q: %w", resolving, notice))
+			var published *publishedNotice
+			if errors.As(err, &published) {
+				// 反映はできた。失敗とは分けて、退避した版の場所だけを知らせる。
+				reflected = published.Error()
 				err = nil
 			}
 			if err != nil {
-				return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
+				return m.conflicts(), "", fmt.Errorf("resolve %q: %w", resolving, err)
 			}
 		}
 		shared := guest.version.kind != 0
@@ -330,13 +373,13 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			if m.published[resolving] {
 				exists, err := hostEntryExists(root, resolving)
 				if err != nil {
-					return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
+					return m.conflicts(), "", fmt.Errorf("resolve %q: %w", resolving, err)
 				}
 				shared = exists
 			}
 		}
 		m.record(resolving, guest.version, shared)
-		return m.conflicts(), nil
+		return m.conflicts(), reflected, nil
 	}
 
 	for name := range m.pending {
@@ -362,18 +405,18 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	if len(names) > 0 {
 		m.review, err = m.direnvReview(ctx, root, contents, want)
 		if err != nil {
-			return m.conflicts(), err
+			return m.conflicts(), "", err
 		}
 	}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return m.conflicts(), err
+			return m.conflicts(), "", err
 		}
 		e := want[name]
 		if m.review.requires(name) {
 			host, err := m.observeHost(ctx, root, name)
 			if err != nil {
-				return m.conflicts(), err
+				return m.conflicts(), "", err
 			}
 			if host.kind == '!' && e.version.kind == 0 && plainDirectoryAt(root, name) {
 				// ホストでもファイルを消し、同じ位置を通常のディレクトリにした。
@@ -393,7 +436,7 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			// 保留し、残りのパスは作り直したポリシーで判定する。
 			review, reviewErr := m.direnvReview(ctx, root, contents, want)
 			if reviewErr != nil {
-				return m.conflicts(), reviewErr
+				return m.conflicts(), "", reviewErr
 			}
 			m.review = review
 		}
@@ -410,17 +453,17 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		if errors.Is(err, errHostChanged) {
 			host, err := m.observeHost(ctx, root, name)
 			if err != nil {
-				return m.conflicts(), err
+				return m.conflicts(), "", err
 			}
 			m.pending[name] = mirrorConflict{host, e.version}
 			continue
 		}
 		if err != nil {
-			return m.conflicts(), fmt.Errorf("reflect VM change to %q: %w", name, err)
+			return m.conflicts(), "", fmt.Errorf("reflect VM change to %q: %w", name, err)
 		}
 		m.record(name, e.version, e.version.kind != 0)
 	}
-	return m.conflicts(), nil
+	return m.conflicts(), "", nil
 }
 
 var errHostChanged = errors.New("host path changed")
@@ -793,10 +836,23 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		return err
 	}
 	if base.kind == 0 {
-		if err := os.Link(staged, dest); err != nil {
+		stagedInfo, err := os.Lstat(staged)
+		if err != nil {
+			return err
+		}
+		if err := linkNewFile(staged, dest); err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return errHostChanged
 			}
+			return err
+		}
+		// リンクした直後に利用者が公開名を消したか置き換えたら、VM の版を反映済み
+		// として記録しない。利用者の変更はそのまま残し、競合として保留する。
+		visible, err := os.Lstat(dest)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && !sameMovedFile(stagedInfo, visible)) {
+			return errHostChanged
+		}
+		if err != nil {
 			return err
 		}
 	} else if err := publishExisting(ctx, dest, path.Join(m.root, path.Dir(name)), checked, staged, want.version.digest, func() error {
@@ -827,6 +883,10 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	}
 	return nil
 }
+
+// linkNewFile は、新しいファイルを公開する。テストは、公開した直後の利用者の
+// 操作を再現するために差し替える。
+var linkNewFile = os.Link
 
 // checkBeforePublishing は、公開の直前の確認をまとめる。時間のかかる .envrc の
 // 増減の確認を先に行い、無視の判定と Gitlink の確認、direnv の設定の版の照合を
