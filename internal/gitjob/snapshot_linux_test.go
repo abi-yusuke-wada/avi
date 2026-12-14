@@ -59,7 +59,7 @@ func TestSnapshotRetriesFileReplacedByDirectoryDuringCopy(t *testing.T) {
 		writeMirrorFile(t, repo, "a/b", "child")
 	}}
 	// 前回の公開に "a" と "a/b" の両方があると、両方がコピーの候補になる。
-	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, []string{"a", "a/b"}, nil, false); err != nil {
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, []string{"a", "a/b"}, nil, rejectNested); err != nil {
 		t.Fatal(err)
 	}
 	if !replaced {
@@ -109,7 +109,7 @@ func TestSnapshotRechecksPathsMissingDuringCopy(t *testing.T) {
 		}
 		step++
 	}}
-	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, nil, nil, false); err != nil {
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, nil, nil, rejectNested); err != nil {
 		t.Fatal(err)
 	}
 	if step != 2 {

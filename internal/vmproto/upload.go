@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // A verify request or snapshot response header declares the total unencoded
@@ -20,7 +21,7 @@ func sendChunks(ctx context.Context, w io.Writer, src io.Reader, remaining int64
 	for remaining > 0 {
 		chunk := buf[4 : 4+min(remaining, chunkSize)]
 		if sourceErr = ctx.Err(); sourceErr == nil {
-			_, sourceErr = io.ReadFull(src, chunk)
+			sourceErr = readChunk(ctx, src, chunk)
 		}
 		if sourceErr != nil {
 			return sourceErr, binary.Write(w, binary.BigEndian, uint32(0))
@@ -32,6 +33,23 @@ func sendChunks(ctx context.Context, w io.Writer, src io.Reader, remaining int64
 		remaining -= int64(len(chunk))
 	}
 	return nil, nil
+}
+
+// readChunk は、src から chunk を満たす。読み取りが止まっても、ctx が終われば
+// 戻り、呼び出し側が中断の印を送れるようにする。その場合、読み取りは後ろで続き、
+// chunk に書き込むので、呼び出し側は chunk を使い回さずに戻ること。
+func readChunk(ctx context.Context, src io.Reader, chunk []byte) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(src, chunk)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func readChunks(r io.Reader, dst io.Writer, remaining int64) (localErr, wireErr error) {
@@ -67,10 +85,94 @@ func receiveVerifyArchive(r io.Reader, dir string, size int64) (path string, loc
 		localErr, wireErr = readChunks(r, io.Discard, size)
 		return "", errors.Join(err, localErr), wireErr
 	}
-	localErr, wireErr = readChunks(r, file, size)
-	localErr = errors.Join(localErr, file.Close())
+	// 保存が止まっても、残りのチャンクと中断の印を読み続けられるよう、保存は
+	// 別の goroutine に任せる。
+	saving := newBackgroundWriter(file, uploadSaveTimeout)
+	localErr, wireErr = readChunks(r, saving, size)
+	localErr = errors.Join(localErr, saving.Close(), file.Close())
 	if localErr != nil || wireErr != nil {
 		return "", errors.Join(localErr, os.Remove(file.Name())), wireErr
 	}
 	return file.Name(), nil, nil
+}
+
+// uploadSaveTimeout は、ゲストが受け取ったチャンクの保存が進まないまま待つ時間の
+// 上限。過ぎたら保存を打ち切り、残りのチャンクは読み捨てる。
+var uploadSaveTimeout = 30 * time.Second
+
+var errUploadSaveStalled = errors.New("saving the verification snapshot stalled")
+
+// backgroundWriter は、書き込みを別の goroutine で行う。dst への書き込みが止まって
+// も、Write と Close は timeout を上限に戻る。打ち切った後も dst への書き込みは
+// 後ろで続くことがあるので、呼び出し側はその結果を使わないこと。
+type backgroundWriter struct {
+	dst     io.Writer
+	timeout time.Duration
+	queue   chan []byte
+	free    chan []byte
+	done    chan struct{}
+	err     error // 書き込む goroutine が done を閉じる前に設定する
+	failed  error // Write と Close を呼ぶ側だけが使う
+}
+
+func newBackgroundWriter(dst io.Writer, timeout time.Duration) *backgroundWriter {
+	// 2 つのバッファを交互に使い、保存している間に次のチャンクを受け取る。
+	w := &backgroundWriter{dst: dst, timeout: timeout, queue: make(chan []byte, 2), free: make(chan []byte, 2), done: make(chan struct{})}
+	w.free <- make([]byte, chunkSize)
+	w.free <- make([]byte, chunkSize)
+	go w.run()
+	return w
+}
+
+func (w *backgroundWriter) run() {
+	defer close(w.done)
+	for buf := range w.queue {
+		if w.err == nil {
+			var n int
+			n, w.err = w.dst.Write(buf)
+			if n != len(buf) && w.err == nil {
+				w.err = io.ErrShortWrite
+			}
+		}
+		w.free <- buf[:cap(buf)]
+	}
+}
+
+// Write は data を写して保存を任せる。空いたバッファを timeout の間待っても
+// 得られなければ、保存が止まったとして失敗を返し、以後の書き込みも失敗させる。
+func (w *backgroundWriter) Write(data []byte) (int, error) {
+	written := 0
+	for written < len(data) {
+		if w.failed != nil {
+			return written, w.failed
+		}
+		timer := time.NewTimer(w.timeout)
+		select {
+		case buf := <-w.free:
+			n := copy(buf, data[written:])
+			w.queue <- buf[:n]
+			written += n
+		case <-timer.C:
+			w.failed = errUploadSaveStalled
+		}
+		timer.Stop()
+	}
+	return written, nil
+}
+
+// Close は、任せた保存が終わるのを timeout を上限に待ち、保存の結果を返す。
+// dst は閉じない。
+func (w *backgroundWriter) Close() error {
+	close(w.queue)
+	if w.failed != nil {
+		return w.failed
+	}
+	timer := time.NewTimer(w.timeout)
+	defer timer.Stop()
+	select {
+	case <-w.done:
+		return w.err
+	case <-timer.C:
+		return errUploadSaveStalled
+	}
 }

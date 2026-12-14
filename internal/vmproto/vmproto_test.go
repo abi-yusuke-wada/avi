@@ -502,6 +502,184 @@ func TestVerificationDiskFailureDrainsRemainingChunks(t *testing.T) {
 	}
 }
 
+// stallingReader は、first を返した後、release が閉じられるまで読み取りを止める。
+// 止まったら stalled を閉じる。
+type stallingReader struct {
+	first   []byte
+	stalled chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *stallingReader) Read(data []byte) (int, error) {
+	if len(r.first) > 0 {
+		n := copy(data, r.first)
+		r.first = r.first[n:]
+		return n, nil
+	}
+	r.once.Do(func() { close(r.stalled) })
+	<-r.release
+	return 0, io.EOF
+}
+
+// 送るアーカイブの読み取りが止まっても、取り消せば中断の印を送って戻る。
+// 受け取る側は、次の要求を同じ接続で読める。
+func TestSendChunksAbortsWhileSourceStalls(t *testing.T) {
+	size := int64(2*chunkSize + 7)
+	src := &stallingReader{first: bytes.Repeat([]byte("x"), chunkSize), stalled: make(chan struct{}), release: make(chan struct{})}
+	defer close(src.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stream bytes.Buffer
+	type result struct{ sourceErr, wireErr error }
+	done := make(chan result, 1)
+	go func() {
+		sourceErr, wireErr := sendChunks(ctx, &stream, src, size)
+		done <- result{sourceErr, wireErr}
+	}()
+	select {
+	case <-src.stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the source was never read past the first chunk")
+	}
+	cancel()
+	var sent result
+	select {
+	case sent = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendChunks kept waiting for the stalled source")
+	}
+	if !errors.Is(sent.sourceErr, context.Canceled) || sent.wireErr != nil {
+		t.Fatalf("source error = %v, transport error = %v", sent.sourceErr, sent.wireErr)
+	}
+	if err := writeFrame(&stream, frame{Operation: "patch"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	localErr, wireErr := readChunks(&stream, io.Discard, size)
+	if localErr == nil || wireErr != nil {
+		t.Fatalf("local error = %v, transport error = %v", localErr, wireErr)
+	}
+	if request, err := readFrame(&stream); err != nil || request.Operation != "patch" {
+		t.Fatalf("next request after the abort = %#v, %v", request, err)
+	}
+}
+
+// ゲストでの保存が止まっても、残りのチャンクを読み捨てて検証の失敗とし、次の
+// 要求を同じ接続で読める。保存の止まりは、チャンクを渡すときにも、最後に保存の
+// 完了を待つときにも見つける。
+func TestVerificationUploadDrainsAfterStalledSave(t *testing.T) {
+	for _, chunks := range []int{1, 4} {
+		t.Run(fmt.Sprintf("%d chunks", chunks), func(t *testing.T) {
+			content := bytes.Repeat([]byte("x"), chunks*chunkSize)
+			var stream bytes.Buffer
+			sourceErr, wireErr := sendChunks(context.Background(), &stream, bytes.NewReader(content), int64(len(content)))
+			if err := errors.Join(sourceErr, wireErr); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFrame(&stream, frame{Operation: "patch"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			sink := newStalledSink(false)
+			defer close(sink.release)
+			saving := newBackgroundWriter(sink, 50*time.Millisecond)
+			done := make(chan error, 1)
+			go func() {
+				localErr, wireErr := readChunks(&stream, saving, int64(len(content)))
+				if wireErr != nil {
+					done <- fmt.Errorf("transport error: %w", wireErr)
+					return
+				}
+				done <- errors.Join(localErr, saving.Close())
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, errUploadSaveStalled) {
+					t.Fatalf("stalled save: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the upload kept waiting for the stalled save")
+			}
+			if request, err := readFrame(&stream); err != nil || request.Operation != "patch" {
+				t.Fatalf("next request after the stalled save = %#v, %v", request, err)
+			}
+		})
+	}
+}
+
+// 検証が残した読み取り専用のディレクトリには、所有者の権限を足す。シンボリック
+// リンクの先と、ワーカーが所有しないディレクトリは変えない。
+func TestMakeDirsWritable(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	for _, name := range []string{"ro/sub", "other"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ro", "sub", "file"), []byte("x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "ro", "link")); err != nil {
+		t.Fatal(err)
+	}
+	otherOwned := os.Getuid() == 0 && os.Chown(filepath.Join(dir, "other"), 12345, 12345) == nil
+	modes := map[string]os.FileMode{"ro/sub": 0o500, "ro": 0o555, "other": 0o555}
+	for _, name := range []string{"ro/sub", "ro", "other"} {
+		if err := os.Chmod(filepath.Join(dir, name), modes[name]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(outside, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, name := range []string{filepath.Join(dir, "ro"), filepath.Join(dir, "ro", "sub"), filepath.Join(dir, "other"), outside} {
+			os.Chmod(name, 0o755)
+		}
+	})
+	if err := makeDirsWritable(dir); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]os.FileMode{"ro": 0o755, "ro/sub": 0o700, "other": 0o755}
+	if otherOwned {
+		want["other"] = 0o555
+	}
+	for name, mode := range want {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || info.Mode().Perm() != mode {
+			t.Errorf("%s: mode %v, want %v (%v)", name, info.Mode().Perm(), mode, err)
+		}
+	}
+	if info, err := os.Stat(outside); err != nil || info.Mode().Perm() != 0o555 {
+		t.Errorf("followed a symlink out of the verification directory: %v, %v", info.Mode().Perm(), err)
+	}
+}
+
+// 中身のある読み取り専用のディレクトリが残っても、検証用のディレクトリを消せる。
+func TestRemoveVerifyDirRemovesReadOnlyDirectories(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root removes read-only directories without changing them")
+	}
+	dir := filepath.Join(t.TempDir(), "verify")
+	if err := os.MkdirAll(filepath.Join(dir, "cache", "module"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cache", "module", "go.mod"), []byte("module m\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cache/module", "cache"} {
+		if err := os.Chmod(filepath.Join(dir, name), 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeVerifyDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verification directory remains: %v", err)
+	}
+}
+
 func TestWorkerKeepsCheckoutOnBrokenVerifyUpload(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMPDIR", root)

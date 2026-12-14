@@ -296,12 +296,80 @@ func (g *guest) verify(ctx context.Context, archive, command string) (output []b
 	if err != nil {
 		return nil, -1, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	defer func() { err = errors.Join(err, removeVerifyDir(dir)) }()
 	checkout := filepath.Join(dir, "checkout")
 	if _, err := gitjob.RestoreSnapshot(ctx, archive, checkout, g.log); err != nil {
 		return nil, -1, err
 	}
 	return g.run(ctx, checkout, command)
+}
+
+// removeVerifyDir は、検証用のディレクトリを消す。検証のコマンドは、中身のある
+// 読み取り専用のディレクトリ（Go のモジュールキャッシュなど）を残すことがあり、
+// os.RemoveAll だけでは消せない。その場合は、dir の中でワーカーが所有する
+// ディレクトリに所有者の権限を足してから消し直す。
+func removeVerifyDir(dir string) error {
+	if os.RemoveAll(dir) == nil {
+		return nil
+	}
+	fixErr := makeDirsWritable(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		return errors.Join(err, fixErr)
+	}
+	return nil
+}
+
+// oPath は Linux の O_PATH。amd64 の syscall パッケージは公開していない。
+const oPath = 0x200000
+
+// makeDirsWritable は、dir とその下のディレクトリのうち、ワーカーが所有するものに
+// 所有者の読み書きと検索の権限を足す。シンボリックリンクはたどらない。各
+// ディレクトリは、名前を引き直さず、開いた記述子を通して変える。
+func makeDirsWritable(dir string) error {
+	fd, err := syscall.Open(dir, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	return makeDirWritable(fd)
+}
+
+// makeDirWritable は、O_PATH で開いたディレクトリ fd とその下を処理し、fd を閉じる。
+func makeDirWritable(fd int) error {
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Uid != uint32(os.Getuid()) {
+		return nil // 所有者でなければ、権限を変えられない。
+	}
+	// O_PATH の記述子には fchmod を使えない。/proc の記述子のリンクは、開いた
+	// ディレクトリそのものを指す。
+	self := fmt.Sprintf("/proc/self/fd/%d", fd)
+	if st.Mode&0o700 != 0o700 {
+		if err := syscall.Chmod(self, st.Mode&0o7777|0o700); err != nil {
+			return err
+		}
+	}
+	dir, err := os.OpenFile(self, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	errs := []error{err}
+	for _, name := range names {
+		child, err := syscall.Openat(int(dir.Fd()), name, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOENT) {
+			continue // ファイルとシンボリックリンクは、親に書き込めれば消せる。
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		errs = append(errs, makeDirWritable(child))
+	}
+	return errors.Join(errs...)
 }
 
 func (g *guest) run(ctx context.Context, checkout, command string) ([]byte, int, error) {

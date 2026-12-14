@@ -450,6 +450,53 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 	}
 }
 
+// VM の中の入れ子のリポジトリは反映せず、ほかの編集は反映して、Claude に伝える。
+// 終了時には、その中身が VM のディスクにしかないので、呼び出し側に残させる。
+func TestLiveWorktreeReportsVMNestedRepository(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "plain"), []byte("base"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(scratch, "vm")
+	baseline, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vm, "plain"), []byte("VM"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(vm, "clone"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, filepath.Join(vm, "clone"), "init", "--quiet", "--template=")
+	guest := &worktreeTestGuest{archive: filepath.Join(scratch, "nested.tar")}
+	if _, err := gitjob.SnapshotKeeping(ctx, vm, guest.archive, baseline, io.Discard, nil); err != nil {
+		t.Fatal(err)
+	}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	result, err := w.Run(ctx, "edit")
+	if err != nil || !strings.Contains(result.Output, `Avi did not reflect "clone"`) {
+		t.Fatalf("result = %#v, error = %v", result, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
+		t.Fatalf("VM edit beside the nested repository: %q, %v", data, err)
+	}
+	if captured, err := w.publishFinal(ctx); captured || err == nil || !strings.Contains(err.Error(), `"clone"`) {
+		t.Fatalf("final publication with a nested repository: captured %v, %v", captured, err)
+	}
+}
+
 func TestFileDigestHonorsCancellation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "archive")
 	if err := os.WriteFile(path, []byte("archive contents"), 0600); err != nil {

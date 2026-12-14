@@ -22,22 +22,89 @@ import (
 // tracked files and unignored untracked files. Git metadata and recognized
 // credential paths are excluded. The source index and worktree are untouched.
 func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer, excludeDirs ...string) error {
-	_, err := writeSnapshot(ctx, dir, archivePath, log, nil, excludeDirs)
+	_, err := writeSnapshot(ctx, dir, archivePath, log, nil, excludeDirs, rejectNested)
 	return err
+}
+
+// nestedPolicy は、Gitlink と入れ子のチェックアウトの扱いを決める。
+type nestedPolicy int
+
+const (
+	// rejectNested は、スナップショットを作らずにエラーを返す。
+	rejectNested nestedPolicy = iota
+	// omitNested は、黙って省く。検証用のスナップショットで使う。
+	omitNested
+	// holdNested は、そのパスに保留の印を入れる。受け取る側は、そのパスと下の
+	// ファイルを変えない。VM の同期用のスナップショットで使う。
+	holdNested
+)
+
+// heldRecord は、保留の印（ディレクトリの項目）に付ける PAX レコードの名前。
+// 印を知らない読み手は、ディレクトリの項目として拒否する。
+const heldRecord = "AVI.held"
+
+func heldHeader(name string) *tar.Header {
+	return &tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o700, Format: tar.FormatPAX, PAXRecords: map[string]string{heldRecord: "nested"}}
+}
+
+func isHeldHeader(h *tar.Header) bool {
+	return h.Typeflag == tar.TypeDir && h.PAXRecords[heldRecord] != ""
+}
+
+// HeldPaths は、VM の同期用スナップショットが保留したパス（サブモジュールや
+// 入れ子のリポジトリ）を返す。その中身はスナップショットになく、VM のディスクに
+// しか残らない。ファイルの中身は読み飛ばす。
+func HeldPaths(archive string) ([]string, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	t := tar.NewReader(f)
+	var held []string
+	for {
+		h, err := t.Next()
+		if errors.Is(err, io.EOF) {
+			return held, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if isHeldHeader(h) {
+			held = append(held, h.Name)
+		}
+	}
 }
 
 // SnapshotWorktree includes files shared during this session even if they
 // became ignored since publication. It reads the current host versions.
 func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error {
-	if err := m.refreshGitDirs(ctx); err != nil {
-		return err
-	}
 	paths := make([]string, 0, len(m.published))
 	for name := range m.published {
 		paths = append(paths, name)
 	}
-	_, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes, true)
-	return err
+	for attempt := 1; ; attempt++ {
+		if err := m.refreshGitDirs(ctx); err != nil {
+			return err
+		}
+		known := len(m.excludes)
+		if _, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes, omitNested); err != nil {
+			return err
+		}
+		// 書いている間に Git の管理ディレクトリが作業ツリーの中へ移されていたら、
+		// その中身を含んでいるかもしれない。取り直した除外の一覧で作り直す。
+		// 前の場所も除外のまま残る。
+		err := m.refreshGitDirs(ctx)
+		if err == nil && len(m.excludes) == known {
+			return nil
+		}
+		if removeErr := os.Remove(archivePath); removeErr != nil || err != nil {
+			return errors.Join(err, removeErr)
+		}
+		if attempt == snapshotAttempts {
+			return fmt.Errorf("the Git directory moved during the snapshot: %w", errHostChanged)
+		}
+	}
 }
 
 // SnapshotKeeping also includes existing paths published in the previous snapshot.
@@ -53,14 +120,16 @@ func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log
 			previous = strings.Split(strings.TrimSuffix(list, "\x00"), "\x00")
 		}
 	}
-	return writeSnapshot(ctx, dir, archivePath, log, previous, nil)
+	// VM の中のサブモジュールや入れ子のリポジトリは、そのパスだけを保留し、
+	// ほかの変更は送る。
+	return writeSnapshot(ctx, dir, archivePath, log, previous, nil, holdNested)
 }
 
 // An editor can save a file while it is being copied. That attempt fails with
 // errHostChanged; retry briefly so the caller gets a consistent archive.
 const snapshotAttempts = 3
 
-func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string) ([]string, error) {
+func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string, policy nestedPolicy) ([]string, error) {
 	top, err := gitOutput(ctx, dir, log, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, fmt.Errorf("find repository root: %w", err)
@@ -69,12 +138,12 @@ func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes, false)
+	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes, policy)
 }
 
-func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string, omitNested bool) ([]string, error) {
+func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy) ([]string, error) {
 	for attempt := 1; ; attempt++ {
-		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes, omitNested)
+		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes, policy)
 		if err == nil || !errors.Is(err, errHostChanged) || errors.Is(err, errNestedCheckout) || attempt == snapshotAttempts || ctx.Err() != nil {
 			return included, err
 		}
@@ -82,15 +151,15 @@ func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Wri
 	}
 }
 
-func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string, omitNested bool) (included []string, err error) {
-	names, err := snapshotNames(ctx, top, log, excludes, previous, omitNested)
+func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy) (included []string, err error) {
+	names, held, err := snapshotNames(ctx, top, log, excludes, previous, policy)
 	if err != nil {
 		return nil, err
 	}
 	// 検証用では、書き終えた後に列挙し直して比べる。included は names の配列を
 	// 使い回すので、先に写しておく。
 	var listed []string
-	if omitNested {
+	if policy == omitNested {
 		listed = slices.Clone(names)
 	}
 	root, err := os.Open(top)
@@ -116,7 +185,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	var absent, nested []string
 	for _, name := range names {
 		version, err := archiveFile(ctx, writer, root, name)
-		if omitNested && errors.Is(err, errNestedCheckout) {
+		if policy != rejectNested && errors.Is(err, errNestedCheckout) {
 			nested = append(nested, name)
 			continue
 		}
@@ -139,7 +208,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		archived[name] = true
 		included = append(included, name)
 	}
-	if omitNested {
+	if policy == omitNested {
 		if err := recheckVerificationSnapshot(ctx, top, log, included, versions, listed, previous, excludes); err != nil {
 			return nil, err
 		}
@@ -157,6 +226,12 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 			return nil, fmt.Errorf("snapshot %q appeared during the copy: %w", name, errHostChanged)
 		}
 	}
+	if policy == holdNested {
+		if included, err = holdNestedPaths(writer, included, held, nested, previous, excludes); err != nil {
+			return nil, err
+		}
+		return included, ctx.Err()
+	}
 	// 入れ子のチェックアウトの中として省いたパスも、その境界が今も残っているかを
 	// 確かめる。コピーの間だけ .git があったなら、省いたファイルは作業ツリーの
 	// ものなので、列挙からやり直す。
@@ -171,6 +246,31 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		return nil, fmt.Errorf("snapshot %q left a nested checkout during the copy: %w", name, errHostChanged)
 	}
 	return included, ctx.Err()
+}
+
+// holdNestedPaths は、VM の同期用のスナップショットに保留の印を書く。held は
+// Gitlink と入れ子のリポジトリ、nested はコピーの途中で入れ子のチェックアウトの
+// 中と分かったファイル。受け取る側は印のパスと下のファイルを変えないので、
+// 前回の一覧にあったその下のパスは、次の回にも引き継ぐ。境界が消えていても
+// 作り直さない。誤って保留しても、手元の版が残るだけで、次の回に送られる。
+func holdNestedPaths(writer *tar.Writer, included, held, nested, previous, excludes []string) ([]string, error) {
+	held = append(held, nested...)
+	sort.Strings(held)
+	held = slices.Compact(held)
+	for _, name := range held {
+		if err := checkSnapshotPath(name); err != nil {
+			return nil, err
+		}
+		if err := writer.WriteHeader(heldHeader(name)); err != nil {
+			return nil, fmt.Errorf("mark %q as held: %w", name, err)
+		}
+	}
+	for _, name := range previous {
+		if excludedFromSession(name, held) && !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
+			included = append(included, name)
+		}
+	}
+	return included, nil
 }
 
 // recheckVerificationSnapshot は、検証用のスナップショットを書き終えた後に、
@@ -206,7 +306,7 @@ func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer,
 			}
 		}
 	}
-	current, err := snapshotNames(ctx, top, log, excludes, previous, true)
+	current, _, err := snapshotNames(ctx, top, log, excludes, previous, omitNested)
 	if err != nil {
 		return err
 	}
@@ -277,10 +377,13 @@ func excludedFromSession(name string, excludes []string) bool {
 	return false
 }
 
-func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string, omitNested bool) ([]string, error) {
+// snapshotNames は、スナップショットに入れるパスを返す。held は、policy が
+// rejectNested 以外のときに見つけた Gitlink と、holdNested のときに見つけた
+// 入れ子のリポジトリ。どちらの下のパスも names に入れない。
+func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string, policy nestedPolicy) (names, held []string, err error) {
 	tracked, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
 	if err != nil {
-		return nil, fmt.Errorf("list tracked files: %w", err)
+		return nil, nil, fmt.Errorf("list tracked files: %w", err)
 	}
 	// Respect global ignore rules while limiting this command to listing names.
 	list := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -293,10 +396,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	}
 	untracked, err := list.Output()
 	if err != nil {
-		return nil, fmt.Errorf("list untracked files: %w", err)
+		return nil, nil, fmt.Errorf("list untracked files: %w", err)
 	}
 	files := make(map[string]struct{})
-	var gitlinks []string
 	for _, name := range previous {
 		if !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			files[name] = struct{}{}
@@ -308,43 +410,47 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 		}
 		metadata, name, ok := strings.Cut(entry, "\t")
 		if !ok {
-			return nil, errors.New("invalid tracked file from Git")
+			return nil, nil, errors.New("invalid tracked file from Git")
 		}
 		if excludedSnapshotPath(name) || excludedFromSession(name, excludes) {
 			continue
 		}
 		if strings.HasPrefix(metadata, "160000 ") {
-			if omitNested {
-				gitlinks = append(gitlinks, name)
+			if policy != rejectNested {
+				held = append(held, name)
 				continue
 			}
-			return nil, fmt.Errorf("snapshot does not support submodule %q", name)
+			return nil, nil, fmt.Errorf("snapshot does not support submodule %q", name)
 		}
 		files[name] = struct{}{}
 	}
 	for _, name := range strings.Split(strings.TrimSuffix(string(untracked), "\x00"), "\x00") {
 		if name != "" && !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			if strings.HasSuffix(name, "/") {
-				if omitNested {
+				switch policy {
+				case omitNested:
+					continue
+				case holdNested:
+					held = append(held, strings.TrimSuffix(name, "/"))
 					continue
 				}
-				return nil, fmt.Errorf("snapshot does not support nested repository %q", name)
+				return nil, nil, fmt.Errorf("snapshot does not support nested repository %q", name)
 			}
 			files[name] = struct{}{}
 		}
 	}
-	names := make([]string, 0, len(files))
+	names = make([]string, 0, len(files))
 	for name := range files {
-		if excludedFromSession(name, gitlinks) {
+		if excludedFromSession(name, held) {
 			continue // Also covers a previous path in a deinitialized submodule.
 		}
 		if err := checkSnapshotPath(name); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return names, nil
+	return names, held, nil
 }
 
 func archivedMode(mode fs.FileMode) int64 {

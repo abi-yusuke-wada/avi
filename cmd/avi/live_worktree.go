@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 	if w.mirror.HasConflicts() {
 		// A manual edit in the user's editor may already have resolved it.
 		// Otherwise hold the next VM command until the user chooses a version.
-		if err := w.publish(ctx); err != nil {
+		if _, err := w.publish(ctx); err != nil {
 			return vmproto.Result{}, err
 		}
 	}
@@ -43,7 +44,9 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 	// A command that consumes its entire budget may still have made edits.
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	return result, errors.Join(err, w.publish(publishCtx))
+	note, publishErr := w.publish(publishCtx)
+	result.Output += note
+	return result, errors.Join(err, publishErr)
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
@@ -62,8 +65,9 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	if err := w.publishArchive(ctx, guestArchive); err != nil {
 		return vmproto.Result{}, err
 	}
+	note := heldNote(guestArchive)
 	if command == "" {
-		return vmproto.Result{Output: "No pending file conflicts."}, nil
+		return vmproto.Result{Output: "No pending file conflicts." + note}, nil
 	}
 	dir, err := os.MkdirTemp(w.scratch, "verify-")
 	if err != nil {
@@ -75,6 +79,7 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 		return vmproto.Result{}, fmt.Errorf("snapshot worktree for verification: %w", err)
 	}
 	result, err := w.guest.Verify(ctx, archive, command)
+	result.Output += note
 	if errors.Is(err, vmproto.ErrConnectionBroken) {
 		keepGuestArchive = true
 		return result, fmt.Errorf("%w; the VM worktree before verification is saved at %q", err, guestArchive)
@@ -129,7 +134,8 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	if w.reviewID == "" || reviewID != w.reviewID {
 		// A publication can replace the pending versions between the user's
 		// decision and the tool call. Show the current review before retrying.
-		return vmproto.Result{}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), w.publish(ctx))
+		_, err := w.publish(ctx)
+		return vmproto.Result{}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), err)
 	}
 	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
@@ -157,29 +163,59 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	return vmproto.Result{Output: message}, reviewErr
 }
 
-func (w *liveWorktree) publish(ctx context.Context) error {
+// publish は、VM の作業ファイルを手元へ反映する。VM が保留したパスがあれば、
+// その旨を伝える文も返す。
+func (w *liveWorktree) publish(ctx context.Context) (string, error) {
 	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(archive)
-	return w.publishArchive(ctx, archive)
+	note := heldNote(archive)
+	return note, w.publishArchive(ctx, archive)
+}
+
+// heldNote は、VM がサブモジュールや入れ子のリポジトリとして保留したパスを
+// 伝える文を返す。そのパスと下のファイルは、手元へ反映していない。
+func heldNote(archive string) string {
+	held, err := gitjob.HeldPaths(archive)
+	if err != nil || len(held) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\nAvi did not reflect %s to the host worktree: the VM has a submodule or nested repository there.\n", quotedList(held))
+}
+
+func quotedList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // publishFinal は、終了時に VM の作業ファイルを手元へ反映する。反映しきれなかった
 // VM の版（競合として保留したものなど）があれば、その版を含むスナップショットを
 // 成果物の保存先に残す。changes.patch はこれより前に採取するので、その後に VM の
 // プロセスが変えた版はここにしかない。captured は、終了時の VM の作業ファイルを
-// 取得できたか。取得できなければ、呼び出し側は VM のディスクを残す。
+// すべて取得できたか。取得できなかったか、VM が保留したパス（サブモジュールや
+// 入れ子のリポジトリ）があれば、呼び出し側は VM のディスクを残す。
 func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, err error) {
 	archive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
 		return false, err
 	}
-	if err := w.publishArchive(ctx, archive); err != nil {
-		return true, fmt.Errorf("%w; the final VM worktree is saved at %q", err, archive)
+	// VM がサブモジュールや入れ子のリポジトリとして保留したパスの中身は、
+	// スナップショットにない。VM のディスクにしか残らないので、取得できなかった
+	// ものとして扱う。
+	held, heldErr := gitjob.HeldPaths(archive)
+	captured = heldErr == nil && len(held) == 0
+	if heldErr == nil && len(held) != 0 {
+		heldErr = fmt.Errorf("the VM has a submodule or nested repository at %s, which Avi did not reflect", quotedList(held))
 	}
-	return true, os.Remove(archive)
+	if err := w.publishArchive(ctx, archive); err != nil {
+		return captured, fmt.Errorf("%w; the final VM worktree is saved at %q", errors.Join(heldErr, err), archive)
+	}
+	return captured, errors.Join(heldErr, os.Remove(archive))
 }
 
 func (w *liveWorktree) publishArchive(ctx context.Context, archive string) error {

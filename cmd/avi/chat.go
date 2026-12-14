@@ -134,7 +134,8 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	}
 	client := vmproto.NewClient(vm.Conn)
 	// VM の編集をパッチとして保存できなかったら、または終了時の VM の作業ファイルを
-	// 取得できなかったら、VM のディスクを消さずに残す。
+	// すべては取得できなかったら（サブモジュールや入れ子のリポジトリの中身を含む）、
+	// VM のディスクを消さずに残す。
 	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
 	// 切れても、そこから編集を取り出せる。
 	keepDisk := false

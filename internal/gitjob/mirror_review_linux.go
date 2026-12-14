@@ -26,7 +26,7 @@ func (m *Mirror) WriteConflictDiff(ctx context.Context, archive string, w io.Wri
 		return err
 	}
 	defer source.Close()
-	entries, err := readMirrorArchive(ctx, source, m.excludes)
+	entries, held, err := readMirrorSnapshot(ctx, source, m.excludes)
 	if err != nil {
 		return err
 	}
@@ -41,6 +41,13 @@ func (m *Mirror) WriteConflictDiff(ctx context.Context, archive string, w io.Wri
 	}
 	defer os.RemoveAll(dir)
 	for _, name := range m.conflicts() {
+		if excludedFromSession(name, held) {
+			// VM の版はスナップショットにない。保留したまま、その旨だけを示す。
+			if _, err := fmt.Fprintf(w, "\n%q\nVM: inside a submodule or nested repository; its version is not available\n", name); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := m.writeFileDiff(ctx, root, source, entries[name], name, dir, w); err != nil {
 			return fmt.Errorf("review %q: %w", name, err)
 		}

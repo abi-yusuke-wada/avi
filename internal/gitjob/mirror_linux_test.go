@@ -1,6 +1,7 @@
 package gitjob
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -302,6 +304,123 @@ func TestMirrorHoldsPathsUnderNewGitlink(t *testing.T) {
 	f.apply("module/previous")
 	checkMirrorFile(t, f.repo, "module/previous", "shared")
 	checkMirrorFile(t, f.repo, "z.txt", "later")
+}
+
+// makeVMNestedRepositories は、VM の作業ツリーで module を Gitlink に置き換え、
+// clone を入れ子のリポジトリとして作る。VM の同期用スナップショットを返す。
+func (f *mirrorFixture) makeVMNestedRepositories() string {
+	f.t.Helper()
+	vmGit := func(args ...string) string {
+		f.t.Helper()
+		out, err := gitOutput(f.ctx, f.vm, io.Discard, args...)
+		if err != nil {
+			f.t.Fatalf("git %v: %v", args, err)
+		}
+		return out
+	}
+	baseline := vmGit("rev-parse", "HEAD")
+	vmGit("rm", "--quiet", "-r", "--cached", "module")
+	vmGit("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
+	writeMirrorFile(f.t, f.vm, "module/previous", "VM")
+	if err := os.Mkdir(filepath.Join(f.vm, "module", ".git"), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	writeMirrorFile(f.t, f.vm, "clone/file", "nested")
+	if _, err := gitOutput(f.ctx, filepath.Join(f.vm, "clone"), io.Discard, "init", "--quiet", "--template="); err != nil {
+		f.t.Fatal(err)
+	}
+	f.sequence++
+	archive := filepath.Join(f.scratch, fmt.Sprintf("guest-%d.tar", f.sequence))
+	manifest, err := SnapshotKeeping(f.ctx, f.vm, archive, baseline, io.Discard, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	// 保留したパスの下にあった前回のパスは、次の回にも引き継ぐ。
+	if !slices.Contains(manifest, "module/previous") {
+		f.t.Fatalf("manifest dropped a path under the held submodule: %q", manifest)
+	}
+	held, err := HeldPaths(archive)
+	if err != nil || !slices.Equal(held, []string{"clone", "module"}) {
+		f.t.Fatalf("held paths = %q, %v", held, err)
+	}
+	return archive
+}
+
+// VM の中のサブモジュールや入れ子のリポジトリは、そのパスだけを保留し、ほかの
+// 変更は反映する。保留したパスの下にある手元のファイルは、消さずに残す。
+func TestMirrorReflectsAroundVMNestedRepositories(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/previous", "shared")
+	writeMirrorFile(t, f.repo, "notes.txt", "base")
+	f.start()
+	writeMirrorFile(t, f.vm, "notes.txt", "VM")
+	archive := f.makeVMNestedRepositories()
+	if pending, err := f.mirror.Apply(f.ctx, archive); err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %q, error = %v", pending, err)
+	}
+	checkMirrorFile(t, f.repo, "notes.txt", "VM")
+	checkMirrorFile(t, f.repo, "module/previous", "shared")
+	if _, err := os.Lstat(filepath.Join(f.repo, "clone")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("nested repository reached the host: %v", err)
+	}
+}
+
+// 保留したパスの下にある競合は、保留したまま示す。VM の版はないので、VM の版を
+// 選ぶ解決は受け付けない。
+func TestMirrorKeepsConflictUnderVMNestedRepository(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "module/previous", "base")
+	f.start()
+	writeMirrorFile(t, f.repo, "module/previous", "host")
+	writeMirrorFile(t, f.vm, "module/previous", "VM edit")
+	f.apply("module/previous")
+	archive := f.makeVMNestedRepositories()
+	if pending, err := f.mirror.Apply(f.ctx, archive); err != nil || !slices.Equal(pending, []string{"module/previous"}) {
+		t.Fatalf("pending = %q, error = %v", pending, err)
+	}
+	var review strings.Builder
+	if err := f.mirror.WriteConflictDiff(f.ctx, archive, &review); err != nil || !strings.Contains(review.String(), "submodule or nested repository") {
+		t.Fatalf("review = %q, error = %v", review.String(), err)
+	}
+	if _, _, err := f.mirror.Resolve(f.ctx, archive, "module/previous", false); err == nil || !strings.Contains(err.Error(), "submodule or nested repository") {
+		t.Fatalf("resolving to a held VM version: %v", err)
+	}
+	checkMirrorFile(t, f.repo, "module/previous", "host")
+}
+
+// 保留の印は、保留したパスの下の項目と一緒には受け付けない。ホストのスナップ
+// ショットとして読むときは、印そのものを受け付けない。
+func TestReadMirrorSnapshotValidatesHeldPaths(t *testing.T) {
+	write := func(t *testing.T, headers ...*tar.Header) *os.File {
+		t.Helper()
+		f, err := os.Create(filepath.Join(t.TempDir(), "snapshot.tar"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		w := tar.NewWriter(f)
+		for _, h := range headers {
+			if err := w.WriteHeader(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	ctx := context.Background()
+	f := write(t, heldHeader("module"), &tar.Header{Name: "module/file", Typeflag: tar.TypeReg, Mode: 0o600})
+	if _, _, err := readMirrorSnapshot(ctx, f, nil); err == nil {
+		t.Fatal("accepted a file under a held path")
+	}
+	f = write(t, heldHeader("module"))
+	if _, held, err := readMirrorSnapshot(ctx, f, nil); err != nil || !slices.Equal(held, []string{"module"}) {
+		t.Fatalf("held = %q, error = %v", held, err)
+	}
+	if _, err := readMirrorArchive(ctx, f, nil); err == nil {
+		t.Fatal("accepted a held path in a host snapshot")
+	}
 }
 
 func TestMirrorKeepsPublishedHostVersionInVerification(t *testing.T) {
@@ -1357,6 +1476,75 @@ func TestMirrorExcludesMovedGitDirectory(t *testing.T) {
 	}
 }
 
+// 同期の途中で Git の管理ディレクトリが作業ツリーの中へ移されても、VM が作った
+// フックをその中へ公開しない。
+func TestMirrorRechecksGitDirectoryBeforePublishing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "a")
+	f.start()
+	writeMirrorFile(t, f.vm, "a", "VM")
+	writeMirrorFile(t, f.vm, "y/hooks/post-checkout", "#!/bin/sh\n")
+	archive := f.snapshot()
+	moved := false
+	ctx := publicationContext{f.ctx, func() {
+		// a を公開している間に、利用者が管理ディレクトリを y へ移す。
+		staged, err := filepath.Glob(filepath.Join(f.repo, ".avi-held-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if moved || len(staged) == 0 {
+			return
+		}
+		moved = true
+		if err := os.Rename(filepath.Join(f.repo, ".git"), filepath.Join(f.repo, "y")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, f.repo, ".git", "gitdir: y\n")
+	}}
+	pending, err := f.mirror.Apply(ctx, archive)
+	if !moved || err != nil || !slices.Equal(pending, []string{"y/hooks/post-checkout"}) {
+		t.Fatalf("moved = %v, pending = %v, error = %v", moved, pending, err)
+	}
+	checkMirrorFile(t, f.repo, "a", "VM")
+	if _, err := os.Lstat(filepath.Join(f.repo, "y", "hooks", "post-checkout")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("VM hook reached the moved Git directory: %v", err)
+	}
+}
+
+// 検証用スナップショットを書いている間に Git の管理ディレクトリが作業ツリーの
+// 中へ移されても、その中身を VM に送らない。
+func TestSnapshotWorktreeRechecksGitDirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "a")
+	writeMirrorFile(t, f.repo, "z", "z")
+	f.start()
+	archive := filepath.Join(f.scratch, "verify.tar")
+	moved := false
+	ctx := publicationContext{f.ctx, func() {
+		// a を書き終え、z をコピーしているところで移す。
+		if info, err := os.Stat(archive); moved || err != nil || info.Size() < 1024 {
+			return
+		}
+		moved = true
+		if err := os.Rename(filepath.Join(f.repo, ".git"), filepath.Join(f.repo, "admin")); err != nil {
+			t.Fatal(err)
+		}
+		writeMirrorFile(t, f.repo, ".git", "gitdir: admin\n")
+	}}
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !moved {
+		t.Fatalf("moved = %v, error = %v", moved, err)
+	}
+	entries := readVerificationArchive(t, f, archive)
+	if _, ok := entries["z"]; !ok {
+		t.Fatalf("verification snapshot lost z: %v", entries)
+	}
+	for name := range entries {
+		if strings.HasPrefix(name, "admin/") {
+			t.Fatalf("verification snapshot includes the moved Git directory: %q", name)
+		}
+	}
+}
+
 // コピーの間だけ入れ子のチェックアウトに見えたために省いたファイルは、
 // 境界がなくなっていれば、スナップショットを作り直して入れる。
 func TestSnapshotWorktreeRechecksTemporaryNestedBoundary(t *testing.T) {
@@ -1477,6 +1665,68 @@ func TestPublishKeepsHostVersionForWaitingWriter(t *testing.T) {
 	checkMirrorFile(t, filepath.Dir(held[0]), "version", "editor")
 }
 
+// 削除の確定の直前に利用者が同じ名前で保存し直したら、その保存を残し、削除は
+// 反映済みにせず保留させる。
+func TestPublishHoldsDeletionWhenNameReturnsBeforeConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "work")
+	writeMirrorFile(t, dir, "work", "before")
+	checked := checkedPublishFile(t, dest)
+	err := publishExisting(context.Background(), dest, dir, checked, "", [sha256.Size]byte{}, func() error {
+		writeMirrorFile(t, dir, "work", "editor")
+		return nil
+	}, io.Discard)
+	if !errors.Is(err, errHostChanged) {
+		t.Fatalf("deletion over a new save: %v", err)
+	}
+	checkMirrorFile(t, dir, "work", "editor")
+}
+
+// 削除を戻せないとき、取り出したホストの版を書き込み用に開こうとして待っている
+// エディターがいれば、その保存先を退避先に残す。
+func TestPublishKeepsDeletedVersionForWaitingWriter(t *testing.T) {
+	dir := t.TempDir()
+	requireLease(t, dir)
+	dest := filepath.Join(dir, "work")
+	writeMirrorFile(t, dir, "work", "before")
+	checked := checkedPublishFile(t, dest)
+	opened := make(chan *os.File, 1)
+	go func() {
+		f, err := os.OpenFile(dest, os.O_WRONLY, 0)
+		if err != nil {
+			f = nil
+		}
+		opened <- f
+	}()
+	for deadline := time.Now().Add(5 * time.Second); !leaseBreakPending(checked.file); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the editor's open did not wait for the lease")
+		}
+	}
+	err := publishExisting(context.Background(), dest, dir, checked, "", [sha256.Size]byte{}, func() error {
+		writeMirrorFile(t, dir, "work", "newer")
+		return nil
+	}, io.Discard)
+	held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
+	var kept *retainedError
+	if !errors.Is(err, errHostChanged) || !errors.As(err, &kept) || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+		t.Fatalf("publish: %v, kept %v (%v)", err, held, globErr)
+	}
+	checkMirrorFile(t, dir, "work", "newer")
+	checked.file.Close()
+	writer := <-opened
+	if writer == nil {
+		t.Fatal("the editor could not open the file")
+	}
+	if _, err := writer.WriteString("editor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkMirrorFile(t, filepath.Dir(held[0]), "version", "editor")
+}
+
 // 利用者が選んだ VM の版を反映できたら、退避した版の場所を知らせる必要があっても、
 // 解決の失敗としては返さない。
 func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
@@ -1487,7 +1737,8 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 	writeMirrorFile(t, f.repo, "file", "host")
 	writeMirrorFile(t, f.vm, "file", "VM")
 	archive := f.apply("file")
-	// 取り出したホストの版を、エディターが書き込み用に開こうとして待つ。
+	// 取り出したホストの版を、エディターが書き込み用に開こうとして待つ。公開を
+	// 続けるのは、その open がリースの解除を求めたことを確かめてから。
 	opened := make(chan *os.File, 1)
 	started := false
 	ctx := publicationContext{f.ctx, func() {
@@ -1496,6 +1747,7 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 			return
 		}
 		started = true
+		lease := leasedDescriptor(t, held[0])
 		go func() {
 			w, err := os.OpenFile(held[0], os.O_WRONLY, 0)
 			if err != nil {
@@ -1503,7 +1755,15 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 			}
 			opened <- w
 		}()
-		time.Sleep(200 * time.Millisecond)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			state, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lease, syscall.F_GETLEASE, 0)
+			if errno == 0 && state != syscall.F_RDLCK {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the editor's open did not wait for the lease")
+			}
+		}
 	}}
 	pending, notice, err := f.mirror.Resolve(ctx, archive, "file", false)
 	if !started || err != nil || len(pending) != 0 || !strings.Contains(notice, ".avi-held-") {
@@ -1513,6 +1773,36 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 	if w := <-opened; w != nil {
 		w.Close()
 	}
+}
+
+// leasedDescriptor は、このプロセスで name の読み取りリースを持つ記述子を返す。
+// リースの解除を求められると F_GETLEASE はリースのない記述子と同じ値を返すので、
+// 解除を求められる前に呼ぶ。
+func leasedDescriptor(t *testing.T, name string) uintptr {
+	t.Helper()
+	name, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err != nil || target != name {
+			continue
+		}
+		state, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETLEASE, 0)
+		if errno == 0 && state == syscall.F_RDLCK {
+			return uintptr(fd)
+		}
+	}
+	t.Fatalf("no read lease on %q", name)
+	return 0
 }
 
 // 相対パスの作業ディレクトリでも、チェックアウトと差分の作成が働く。

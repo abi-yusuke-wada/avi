@@ -130,25 +130,36 @@ func (m *Mirror) refreshGitDirs(ctx context.Context) error {
 // The payload of each regular entry is contiguous in Avi's uncompressed tar.
 // Record its physical offset so changed files can be read directly afterward.
 func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[string]mirrorEntry, error) {
+	entries, held, err := readMirrorSnapshot(ctx, f, excludes)
+	if err == nil && len(held) != 0 {
+		err = fmt.Errorf("unexpected held path %q in snapshot", held[0])
+	}
+	return entries, err
+}
+
+// readMirrorSnapshot は、readMirrorArchive と同じく検証したうえで、VM の同期用
+// スナップショットが保留したパスも返す。保留したパスの下に項目があれば拒否する。
+func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ map[string]mirrorEntry, held []string, err error) {
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// tar.Reader accepts EOF at a header boundary. A partial listing must not
 	// be interpreted as deletions; tar.Writer.Close emits two zero blocks.
 	var trailer [1024]byte
 	if info.Size() < int64(len(trailer)) || info.Size()%512 != 0 {
-		return nil, errors.New("incomplete worktree snapshot")
+		return nil, nil, errors.New("incomplete worktree snapshot")
 	}
 	if _, err := f.ReadAt(trailer[:], info.Size()-int64(len(trailer))); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if trailer != [1024]byte{} {
-		return nil, errors.New("missing worktree snapshot trailer")
+		return nil, nil, errors.New("missing worktree snapshot trailer")
 	}
 	source := io.NewSectionReader(f, 0, info.Size())
 	t := tar.NewReader(snapshotReader{ctx, source})
 	entries := make(map[string]mirrorEntry)
+	heldSet := make(map[string]bool)
 	var payloadEnd int64
 	for {
 		h, err := t.Next()
@@ -156,31 +167,36 @@ func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := checkSnapshotPath(h.Name); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// tar.Reader expands sparse entries; their logical data is not a
 		// contiguous slice of the archive. Snapshot never emits these.
 		for key := range h.PAXRecords {
 			if strings.HasPrefix(key, "GNU.sparse.") || key == "SCHILY.realsize" {
-				return nil, fmt.Errorf("sparse snapshot file %q is unsupported", h.Name)
+				return nil, nil, fmt.Errorf("sparse snapshot file %q is unsupported", h.Name)
 			}
 		}
 		offset, err := source.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if h.Size < 0 || h.Size > info.Size()-int64(len(trailer))-offset {
-			return nil, fmt.Errorf("archive file %q exceeds snapshot size", h.Name)
+			return nil, nil, fmt.Errorf("archive file %q exceeds snapshot size", h.Name)
 		}
 		payloadEnd = offset + h.Size
 		if excludedFromSession(h.Name, excludes) {
 			continue
 		}
-		if _, dup := entries[h.Name]; dup {
-			return nil, fmt.Errorf("duplicate archive path %q", h.Name)
+		if _, dup := entries[h.Name]; dup || heldSet[h.Name] {
+			return nil, nil, fmt.Errorf("duplicate archive path %q", h.Name)
+		}
+		if isHeldHeader(h) {
+			heldSet[h.Name] = true
+			held = append(held, h.Name)
+			continue
 		}
 		e := mirrorEntry{offset: offset}
 		switch h.Typeflag {
@@ -190,20 +206,20 @@ func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[
 			hash := sha256.New()
 			e.size, err = io.Copy(hash, t)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			copy(e.version.digest[:], hash.Sum(nil))
 			if e.size != h.Size {
-				return nil, fmt.Errorf("incomplete payload for %q", h.Name)
+				return nil, nil, fmt.Errorf("incomplete payload for %q", h.Name)
 			}
 		case tar.TypeSymlink:
 			if err := checkSnapshotLink(h.Name, h.Linkname); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			e.version.kind = tar.TypeSymlink
 			e.version.target = h.Linkname
 		default:
-			return nil, fmt.Errorf("unsupported archive entry type %d for %q", h.Typeflag, h.Name)
+			return nil, nil, fmt.Errorf("unsupported archive entry type %d for %q", h.Typeflag, h.Name)
 		}
 		entries[h.Name] = e
 	}
@@ -211,16 +227,20 @@ func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[
 	// zero bytes inside a file cannot stand in for a missing trailer.
 	trailerOffset := (payloadEnd + 511) / 512 * 512
 	if trailerOffset+int64(len(trailer)) != info.Size() {
-		return nil, errors.New("invalid worktree snapshot trailer position")
+		return nil, nil, errors.New("invalid worktree snapshot trailer position")
 	}
 	for name := range entries {
 		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 			if _, ok := entries[dir]; ok {
-				return nil, fmt.Errorf("archive file %q also used as a directory", dir)
+				return nil, nil, fmt.Errorf("archive file %q also used as a directory", dir)
+			}
+			if heldSet[dir] {
+				return nil, nil, fmt.Errorf("archive file %q is under held path %q", name, dir)
 			}
 		}
 	}
-	return entries, ctx.Err()
+	sort.Strings(held)
+	return entries, held, ctx.Err()
 }
 
 // Apply installs completed VM changes in the host worktree without writing to
@@ -330,7 +350,9 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		return m.conflicts(), "", err
 	}
 	defer contents.Close()
-	want, err := readMirrorArchive(ctx, contents, m.excludes)
+	// VM が保留したパス（サブモジュールや入れ子のリポジトリ）とその下は、
+	// スナップショットに中身がない。手元の版も、記録した版も変えない。
+	want, held, err := readMirrorSnapshot(ctx, contents, m.excludes)
 	if err != nil {
 		return m.conflicts(), "", err
 	}
@@ -340,6 +362,9 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	}
 	defer root.Close()
 	if resolving != "" {
+		if excludedFromSession(resolving, held) {
+			return m.conflicts(), "", fmt.Errorf("the VM has %q in a submodule or nested repository, which Avi does not reflect", resolving)
+		}
 		guest := want[resolving]
 		host, err := m.observeHost(ctx, root, resolving)
 		if err != nil {
@@ -383,13 +408,13 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	}
 
 	for name := range m.pending {
-		if m.base[name] == want[name].version {
+		if !excludedFromSession(name, held) && m.base[name] == want[name].version {
 			delete(m.pending, name)
 		}
 	}
 	var names []string
 	for name := range m.base {
-		if _, ok := want[name]; !ok {
+		if _, ok := want[name]; !ok && !excludedFromSession(name, held) {
 			names = append(names, name)
 		}
 	}
@@ -803,12 +828,6 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		defer parent.Close()
 		dest = fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 	}
-	if want.version.kind == tar.TypeSymlink {
-		target := path.Clean(path.Join(path.Dir(name), want.version.target))
-		if excludedSnapshotPath(target) || excludedFromSession(target, m.excludes) {
-			return errHostChanged
-		}
-	}
 	var staged string
 	if want.version.kind != 0 {
 		staged, err = stageMirrorFile(ctx, path.Dir(dest), current, perm, want, contents)
@@ -834,6 +853,14 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	}
 	if err := m.checkBeforePublishing(ctx, root, name, want.version.kind != 0, checkDirenv); err != nil {
 		return err
+	}
+	// 除外の一覧は、checkBeforePublishing が Git の管理ディレクトリの今の場所で
+	// 更新してある。
+	if want.version.kind == tar.TypeSymlink {
+		target := path.Clean(path.Join(path.Dir(name), want.version.target))
+		if excludedSnapshotPath(target) || excludedFromSession(target, m.excludes) {
+			return errHostChanged
+		}
 	}
 	if base.kind == 0 {
 		stagedInfo, err := os.Lstat(staged)
@@ -889,14 +916,23 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 var linkNewFile = os.Link
 
 // checkBeforePublishing は、公開の直前の確認をまとめる。時間のかかる .envrc の
-// 増減の確認を先に行い、無視の判定と Gitlink の確認、direnv の設定の版の照合を
-// 公開の直前に置く。checkDirenv は、利用者が選んだ版を反映するときは false。
+// 増減の確認を先に行い、Git の管理ディレクトリの場所の取り直し、無視の判定と
+// Gitlink の確認、direnv の設定の版の照合を公開の直前に置く。checkDirenv は、
+// 利用者が選んだ版を反映するときは false。
 func (m *Mirror) checkBeforePublishing(ctx context.Context, root *os.File, name string, adding, checkDirenv bool) error {
 	// 削除はコードを持ち込めないので、.envrc の増減までは確かめない。
 	if checkDirenv && adding {
 		if err := m.verifyEnvrcSet(ctx); err != nil {
 			return err
 		}
+	}
+	// 同期の途中で Git の管理ディレクトリが作業ツリーの中の別の名前へ移されて
+	// いたら、その中へ公開しない。前の場所も除外のまま残る。
+	if err := m.refreshGitDirs(ctx); err != nil {
+		return err
+	}
+	if excludedFromSession(name, m.excludes) {
+		return errHostChanged
 	}
 	// コピーの間に、利用者がこのパスを無視対象にしたり、Gitlink としてステージ
 	// したりしたかもしれない。最初の判定で保留されたはずの更新が手元の版を

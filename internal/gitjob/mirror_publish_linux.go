@@ -209,6 +209,15 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 		case !sameMovedFile(stagedInfo, visible):
 			err = errHostChanged
 		}
+	} else if err == nil && staged == "" {
+		// 削除の確定の直前に、利用者が同じ名前で保存し直していたら、削除を反映済み
+		// として記録しない。その保存は残し、下の処理が競合として保留させる。
+		if _, statErr := os.Lstat(dest); !errors.Is(statErr, fs.ErrNotExist) {
+			err = statErr
+			if err == nil {
+				err = errHostChanged
+			}
+		}
 	}
 	if err != nil {
 		if exchanged || linked {
@@ -229,7 +238,14 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 			if !matches || checked.keepBackup || !errors.Is(undo, fs.ErrExist) {
 				return retained(err, "host file retained at %q after %v; restoring it: %v", held("version"), err, undo)
 			}
+			// 公開名は別の保存が占めているので、退避先が取り出した版の最後の名前に
+			// なる。その版を書き込み用に開こうとして待っているエディターがいれば、
+			// 保存先を取り出せるよう残す。
+			if checked.info.Mode().IsRegular() && leaseBreakPending(checked.file) {
+				return retained(err, "an editor was opening the earlier host file for writing; it is retained at %q after %v", held("version"), err)
+			}
 		}
+		// 戻せたなら、公開名が同じ版を指すので、退避先の名前は余分になる。
 		return errors.Join(err, os.Remove(saved))
 	}
 	// ここからは VM の版を公開済み。失敗は公開の失敗として返さず、退避先を
