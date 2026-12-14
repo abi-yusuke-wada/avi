@@ -137,11 +137,19 @@ func (c *Client) Patch(ctx context.Context, w io.Writer) error {
 }
 
 func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w io.Writer, limit int64, closeSnapshot func() error) (response frame, err error) {
-	defer func() {
-		if closeSnapshot != nil {
-			err = errors.Join(err, closeSnapshot())
-		}
-	}()
+	// スナップショットの出力先への保存は別の goroutine で行う。出力先が止まっても、
+	// 取り消しや期限で保存を打ち切り、残りの本文を読み捨てて接続をそろえる。
+	// 本文を受け取る前に終わっても、出力先を閉じ終えるのは期限付きで待つ。
+	var save *snapshotSave
+	saveDone := false
+	if closeSnapshot != nil {
+		save = startSnapshotSave(ctx, w, closeSnapshot)
+		defer func() {
+			if !saveDone {
+				err = errors.Join(err, save.discard())
+			}
+		}()
+	}
 	if err := c.Ready(ctx); err != nil {
 		return frame{}, err
 	}
@@ -206,7 +214,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			c.unsynced.Store(response.Unsynced)
 			return nil
 		}
-		if closeSnapshot == nil {
+		if save == nil {
 			return c.withDeadline(ctx, func() error {
 				if err := send(); err != nil {
 					return err
@@ -220,10 +228,6 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 		// スナップショットの本文はチャンクで届く。中断されたらワーカーに cancel を
 		// 送る。ワーカーは送信中のチャンクの後に中断の印を送るので、本文の大きさに
 		// よらず、猶予の間に接続をそろえたまま受信を終えられる。
-		// 出力先への保存は別の goroutine で行う。出力先が止まっても、取り消しや
-		// 期限で保存を打ち切り、残りの本文を読み捨てて接続をそろえる。
-		save := startSnapshotSave(ctx, w, closeSnapshot)
-		closeSnapshot = nil
 		var localErr error
 		err := c.finishRun(ctx, func() error {
 			f, err := readFrame(c.conn)
@@ -249,11 +253,19 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			response = f
 			return nil
 		})
+		if err != nil {
+			// 接続が壊れた。保存の完了は待たずに打ち切り、すぐに接続を手放す。
+			// 出力先は、止まっていなければその後に閉じる。
+			save.cancel()
+			saveDone = true
+			return err
+		}
 		saveErr := save.finish()
-		if err != nil || response.Error != "" {
+		saveDone = true
+		if response.Error != "" {
 			// 保存の失敗は、接続の失敗とは分けて返す。
 			sink.err = saveErr
-			return err
+			return nil
 		}
 		sink.err = errors.Join(localErr, saveErr, ctx.Err())
 		// The complete response is drained. Give this short receipt its own
@@ -367,20 +379,31 @@ var errSaveStopped = errors.New("snapshot was not saved before the request ended
 type snapshotSave struct {
 	pr      *io.PipeReader
 	pw      *io.PipeWriter
-	done    chan error
+	done    chan saveResult
 	stopped chan struct{}
 	once    sync.Once
 	stop    func() bool
 }
 
+// saveResult は、出力先への書き込みと close の結果。
+type saveResult struct{ copy, close error }
+
 func startSnapshotSave(ctx context.Context, w io.Writer, closeDest func() error) *snapshotSave {
 	pr, pw := io.Pipe()
-	s := &snapshotSave{pr: pr, pw: pw, done: make(chan error, 1), stopped: make(chan struct{})}
+	s := &snapshotSave{pr: pr, pw: pw, done: make(chan saveResult, 1), stopped: make(chan struct{})}
 	go func() {
 		_, err := io.Copy(w, pr)
 		// 書き込みに失敗したら、受信側の Write もすぐに失敗させる。
 		pr.CloseWithError(err)
-		s.done <- errors.Join(err, closeDest())
+		select {
+		case <-s.stopped:
+			// 打ち切った読み口から読んだ失敗は、打ち切りとして伝える。
+			if errors.Is(err, io.ErrClosedPipe) {
+				err = errSaveStopped
+			}
+		default:
+		}
+		s.done <- saveResult{copy: err, close: closeDest()}
 	}()
 	s.stop = context.AfterFunc(ctx, s.abandon)
 	return s
@@ -399,6 +422,14 @@ func (s *snapshotSave) abandon() {
 	})
 }
 
+// cancel は、保存を打ち切り、完了を待たない。止まっていない出力先は、
+// その後に閉じられる。
+func (s *snapshotSave) cancel() {
+	s.stop()
+	s.abandon()
+	s.pw.Close()
+}
+
 // saveCloseGrace は、保存を打ち切った後に、出力先を閉じ終えるのを待つ時間。
 // 出力先が止まっていなければ、打ち切るとすぐに閉じ終わる。
 const saveCloseGrace = time.Second
@@ -410,15 +441,31 @@ func (s *snapshotSave) finish() error {
 	defer s.stop()
 	s.pw.Close()
 	select {
-	case err := <-s.done:
-		return err
+	case r := <-s.done:
+		return errors.Join(r.copy, r.close)
 	case <-s.stopped:
 	}
 	timer := time.NewTimer(saveCloseGrace)
 	defer timer.Stop()
 	select {
-	case err := <-s.done:
-		return err
+	case r := <-s.done:
+		return errors.Join(r.copy, r.close)
+	case <-timer.C:
+		return errSaveStopped
+	}
+}
+
+// discard は、本文を渡さずに出力先を閉じる。出力先を閉じ終えるのを
+// saveCloseGrace だけ待ち、終わらなければ errSaveStopped を返す。何も書いて
+// いないので、close の結果だけを返す。
+func (s *snapshotSave) discard() error {
+	defer s.stop()
+	s.pw.Close()
+	timer := time.NewTimer(saveCloseGrace)
+	defer timer.Stop()
+	select {
+	case r := <-s.done:
+		return r.close
 	case <-timer.C:
 		return errSaveStopped
 	}

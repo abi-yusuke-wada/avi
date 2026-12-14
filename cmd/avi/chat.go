@@ -133,7 +133,8 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		return err
 	}
 	client := vmproto.NewClient(vm.Conn)
-	// VM の編集をパッチとして保存できなかったら、VM のディスクを消さずに残す。
+	// VM の編集をパッチとして保存できなかったら、または終了時の VM の作業ファイルを
+	// 取得できなかったら、VM のディスクを消さずに残す。
 	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
 	// 切れても、そこから編集を取り出せる。
 	keepDisk := false
@@ -150,10 +151,10 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		}
 		switch {
 		case disk != "" && err == nil:
-			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
+			fmt.Fprintf(stderr, "Some VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
 		case disk != "":
 			// ベースイメージを GC から守れたかは分からない。その旨も伝える。
-			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, but its base image may not be protected from garbage collection; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
+			fmt.Fprintf(stderr, "Some VM changes could not be saved. The VM disk is kept at %s, but its base image may not be protected from garbage collection; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
 		}
 		if err != nil {
 			jobErr = errors.Join(jobErr, fmt.Errorf("keep VM disk with unsaved changes: %w", err))
@@ -171,7 +172,12 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	defer func() {
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		jobErr = errors.Join(jobErr, worktree.publishFinal(publishCtx))
+		captured, err := worktree.publishFinal(publishCtx)
+		if !captured {
+			// changes.patch の後に VM のプロセスが変えた版は、ディスクにしか残らない。
+			keepDisk = true
+		}
+		jobErr = errors.Join(jobErr, err)
 	}()
 	// Save the review artifact first, even if an interrupted tool left edits
 	// to publish or the final worktree transfer times out.

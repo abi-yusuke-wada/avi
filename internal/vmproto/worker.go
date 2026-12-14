@@ -30,6 +30,15 @@ type guest struct {
 	// ショットを最後まで送れた場合だけ設定し、受領されたら published にする。
 	awaitingReceipt bool
 	sent            []string
+	// diskSync は、最後に始めたディスクへの書き出し。終わるまで次を始めない。
+	diskSync *diskSync
+}
+
+// diskSync は、別の goroutine で行うディスクへの書き出し。err は done が
+// 閉じた後に読む。
+type diskSync struct {
+	done chan struct{}
+	err  error
 }
 
 // Worker runs in the guest and opens the dedicated virtio serial port.
@@ -484,31 +493,52 @@ const syncGrace = time.Second
 // 確かめられたかを返す。書き出しは取り消せないので、別の goroutine で行い、
 // コマンドの期限か取り消しまで待つ。待ちきれなければ確かめられなかったと返し、
 // 応答を遅らせてホストとの接続を失わないようにする。書き出しはその後も続く。
+// ディスクが止まっても書き出しが積み重ならないよう、同時に行うのは1件だけにする。
 func (g *guest) syncCheckout(ctx context.Context) bool {
-	done := make(chan error, 1)
-	go func() { done <- syncFilesystem(g.checkout) }()
 	wait := ctx
 	if ctx.Err() != nil {
 		var cancel context.CancelFunc
 		wait, cancel = context.WithTimeout(context.WithoutCancel(ctx), syncGrace)
 		defer cancel()
 	}
-	var err error
-	select {
-	case err = <-done:
-	case <-wait.Done():
-		select {
-		case err = <-done:
-		default:
-			fmt.Fprintln(g.log, "write guest checkout to disk: not confirmed before the command's response")
-			return false
-		}
+	// 前のコマンドの書き出しが残っていれば、終わるのを待つ。それはこのコマンドの
+	// 編集より前に始まったので、終わってもこのコマンドの編集を書き出したとは
+	// 限らない。この後に始める書き出しの完了だけを確かめる。
+	if earlier := g.diskSync; earlier != nil && !earlier.wait(wait) {
+		fmt.Fprintln(g.log, "write guest checkout to disk: an earlier write is still running")
+		return false
 	}
-	if err != nil {
-		fmt.Fprintf(g.log, "write guest checkout to disk: %v\n", err)
+	current := &diskSync{done: make(chan struct{})}
+	g.diskSync = current
+	go func(dir string) {
+		current.err = syncFilesystem(dir)
+		close(current.done)
+	}(g.checkout)
+	if !current.wait(wait) {
+		fmt.Fprintln(g.log, "write guest checkout to disk: not confirmed before the command's response")
+		return false
+	}
+	if current.err != nil {
+		fmt.Fprintf(g.log, "write guest checkout to disk: %v\n", current.err)
 		return false
 	}
 	return true
+}
+
+// wait は、書き出しが終わるまで、または ctx が終わるまで待ち、終わったかを返す。
+// 同時に起きたら、書き出しの完了を選ぶ。
+func (s *diskSync) wait(ctx context.Context) bool {
+	select {
+	case <-s.done:
+		return true
+	case <-ctx.Done():
+		select {
+		case <-s.done:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。

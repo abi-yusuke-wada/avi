@@ -197,6 +197,19 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 	if err == nil && confirm != nil {
 		err = confirm()
 	}
+	if err == nil && (exchanged || linked) {
+		// 公開した直後に利用者が公開名を消したか置き換えたら、VM の版を反映済みと
+		// して記録しない。下の巻き戻しが、退避先を知らせて保留させる。
+		visible, statErr := os.Lstat(dest)
+		switch {
+		case errors.Is(statErr, fs.ErrNotExist):
+			err = errHostChanged
+		case statErr != nil:
+			err = statErr
+		case !sameMovedFile(stagedInfo, visible):
+			err = errHostChanged
+		}
+	}
 	if err != nil {
 		if exchanged || linked {
 			// Swap back without throwing away a second save. If the editor

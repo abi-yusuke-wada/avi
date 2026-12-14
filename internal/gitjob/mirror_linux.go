@@ -325,7 +325,15 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			// Keeping a private, ignored host file must never publish it
 			// to a later verification checkout. 公開済みのファイルは、後から
 			// 無視対象になって自動反映できなくなっても、実在する限り検証に含める。
-			shared = m.published[resolving] && hostEntryExists(root, resolving)
+			// 有無を確かめられなければ、保留と共有の記録を変えずに戻る。
+			shared = false
+			if m.published[resolving] {
+				exists, err := hostEntryExists(root, resolving)
+				if err != nil {
+					return m.conflicts(), fmt.Errorf("resolve %q: %w", resolving, err)
+				}
+				shared = exists
+			}
 		}
 		m.record(resolving, guest.version, shared)
 		return m.conflicts(), nil
@@ -634,17 +642,29 @@ func (m *Mirror) indexGitlink(ctx context.Context, names []string) (bool, error)
 }
 
 // hostEntryExists reports whether a regular file or symlink is at name,
-// regardless of ignore rules, without entering a nested checkout.
-func hostEntryExists(root *os.File, name string) bool {
+// regardless of ignore rules, without entering a nested checkout. It reports
+// absence only when it is certain; permission and I/O errors are returned.
+func hostEntryExists(root *os.File, name string) (bool, error) {
 	parent, err := mirrorParent(root, name, false)
+	// 親がない、ファイルやリンクに置き換わった、入れ子のチェックアウトの中にある、
+	// のいずれも、作業ツリーのファイルとしてはない。
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errHostChanged) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	if parent != root {
 		defer parent.Close()
 	}
 	info, err := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
-	return err == nil && (info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0, nil
 }
 
 // plainDirectoryAt reports whether name is a directory in the host worktree

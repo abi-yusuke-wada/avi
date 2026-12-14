@@ -126,6 +126,11 @@ func repositoryEnv(workdir, gitDir string) []string {
 
 // runGit ignores the caller's GIT_ variables; env supplies the ones to use.
 func runGit(ctx context.Context, dir string, env []string, stdout, stderr io.Writer, args ...string) error {
+	return runGitInput(ctx, dir, env, nil, stdout, stderr, args...)
+}
+
+// runGitInput は runGit と同じだが、stdin を Git の標準入力に渡す。
+func runGitInput(ctx context.Context, dir string, env []string, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
 	options := []string{
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
@@ -136,7 +141,7 @@ func runGit(ctx context.Context, dir string, env []string, stdout, stderr io.Wri
 	}
 	cmd := exec.CommandContext(ctx, "git", append(options, args...)...)
 	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = time.Second
 	for _, variable := range os.Environ() {
 		if !strings.HasPrefix(variable, "GIT_") {

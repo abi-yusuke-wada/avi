@@ -258,7 +258,8 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 	// まとめて外すので、個別には見ない。
 	slices.SortFunc(changed, func(a, b change) int { return strings.Compare(a.dir, b.dir) })
 	gone := make(map[string]bool)
-	var rescan, reread []string
+	var rescan []string
+	var reread []change
 	for _, c := range changed {
 		switch {
 		case underAny(gone, c.dir):
@@ -274,7 +275,7 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 				rescan = append(rescan, c.dir)
 			}
 		default:
-			reread = append(reread, c.dir)
+			reread = append(reread, c)
 		}
 	}
 	if err := s.forget(ctx, gone); err != nil {
@@ -285,10 +286,15 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 			return err
 		}
 	}
-	for _, dir := range reread {
-		subdirs, err := m.scanDir(ctx, s, dir)
+	for _, c := range reread {
+		subdirs, err := m.scanDir(ctx, s, c.dir)
 		if err != nil {
 			return err
+		}
+		// 分類した後に置き換わったディレクトリを読んでいたら、既知の子も別物かも
+		// しれない。この公開は保留させ、作業ツリーを走査し直したポリシーを求める。
+		if state, ok := s.dirs[c.dir]; !ok || !state.sameDirectory(c.info) {
+			return errDirenvChanged
 		}
 		for _, sub := range subdirs {
 			if _, known := s.dirs[sub]; !known {

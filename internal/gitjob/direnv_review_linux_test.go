@@ -373,6 +373,40 @@ func TestEnvrcScanForgetsRemovedDirectoriesTogether(t *testing.T) {
 	}
 }
 
+// 変わったディレクトリを読み直す直前に、別のディレクトリに置き換わったら、既知の
+// 子も別物かもしれない。読んだ内容は信用せず、ポリシーを作り直させる。
+func TestEnvrcScanRejectsDirectoryReplacedBeforeReread(t *testing.T) {
+	original := racySlack
+	racySlack = 20 * time.Millisecond
+	t.Cleanup(func() { racySlack = original })
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "d/sub/file", "x")
+	f.start()
+	time.Sleep(100 * time.Millisecond)
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	writeMirrorFile(t, f.repo, "d/added", "x")
+	// 状態の確認で記録の数だけ ctx.Err() を呼んだ後、d を読み直す直前に置き換える。
+	calls, replaced := 0, false
+	ctx := publicationContext{f.ctx, func() {
+		calls++
+		if calls == len(scan.dirs)+1 {
+			replaced = true
+			d := filepath.Join(f.repo, "d")
+			if err := os.Rename(d, d+"-old"); err != nil {
+				t.Fatal(err)
+			}
+			writeMirrorFile(t, f.repo, "d/sub/.envrc", "use flake\n")
+		}
+	}}
+	if err := f.mirror.refreshEnvrcScan(ctx, scan); !errors.Is(err, errDirenvChanged) || !replaced {
+		t.Fatalf("reread of a replaced directory: replaced %v, %v", replaced, err)
+	}
+}
+
 // 再検査で、消えたとは言えないエラーが出たディレクトリは、記録を消さずに読めない
 // ものとして扱う。公開の前の確認は、作業ツリーを走査し直したポリシーを求める。
 func TestEnvrcScanKeepsDirectoryWithUncertainError(t *testing.T) {

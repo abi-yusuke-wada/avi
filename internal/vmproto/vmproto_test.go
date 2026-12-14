@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -818,7 +819,9 @@ func TestRunRespondsBeforeSlowDiskSync(t *testing.T) {
 	snapshot := hostEditSnapshot(t, ctx)
 	release := make(chan struct{})
 	original := syncFilesystem
+	var calls atomic.Int32
 	syncFilesystem = func(dir string) error {
+		calls.Add(1)
 		<-release
 		return original(dir)
 	}
@@ -849,24 +852,76 @@ func TestRunRespondsBeforeSlowDiskSync(t *testing.T) {
 	if client.EditsOnDisk() {
 		t.Fatal("reported the command's edits on disk before the guest wrote them")
 	}
+	// 書き出しが止まったままなら、次のコマンドは新しい書き出しを始めず、
+	// 前の書き出しで自分の編集を書き出したとも扱わない。
+	runCtx, stop = context.WithTimeout(ctx, 4*time.Second)
+	result, err = client.Run(runCtx, "echo again >> note")
+	stop()
+	if err != nil || result.ExitCode != 0 || client.EditsOnDisk() || calls.Load() != 1 {
+		t.Fatalf("command behind a stalled disk write: %#v, %v, on disk %v, writes %d", result, err, client.EditsOnDisk(), calls.Load())
+	}
 	close(release)
-	if r, err := client.Run(ctx, "cat note"); err != nil || r.Output != "edited\n" {
+	if r, err := client.Run(ctx, "cat note"); err != nil || r.Output != "edited\nagain\n" {
 		t.Fatalf("next command on the same connection: %#v, %v", r, err)
 	}
-	if !client.EditsOnDisk() {
-		t.Fatal("a completed disk write was not reported")
+	if !client.EditsOnDisk() || calls.Load() != 2 {
+		t.Fatalf("a completed disk write was not reported: on disk %v, writes %d", client.EditsOnDisk(), calls.Load())
 	}
 }
 
-// stalledSink は、release が閉じられるまで書き込みを止める出力先。
-type stalledSink struct{ release chan struct{} }
+// stalledSink は、release が閉じられるまで書き込み（stallClose なら close）を
+// 止める出力先。止まったら entered を閉じる。
+type stalledSink struct {
+	release    chan struct{}
+	entered    chan struct{}
+	once       sync.Once
+	stallClose bool
+}
+
+func newStalledSink(stallClose bool) *stalledSink {
+	return &stalledSink{release: make(chan struct{}), entered: make(chan struct{}), stallClose: stallClose}
+}
+
+func (s *stalledSink) stall() {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
 
 func (s *stalledSink) Write(data []byte) (int, error) {
-	<-s.release
+	if !s.stallClose {
+		s.stall()
+	}
 	return len(data), nil
 }
 
-func (s *stalledSink) Close() error { return nil }
+func (s *stalledSink) Close() error {
+	if s.stallClose {
+		s.stall()
+	}
+	return nil
+}
+
+// waitStalled は、出力先が止まるまで待つ。止まらなければテストを失敗させる。
+func (s *stalledSink) waitStalled(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the destination was never written")
+	}
+}
+
+// waitSnapshot は、Snapshot の結果を待つ。出力先を待ち続けていたら失敗させる。
+func waitSnapshot(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot kept waiting for the stalled destination")
+		return nil
+	}
+}
 
 // 出力先への保存が止まっても、スナップショットは要求の期限で戻り、接続を保つ。
 // 保存を確かめられなかったスナップショットは受領しない。
@@ -891,17 +946,17 @@ func TestSnapshotStopsWaitingForStalledDestination(t *testing.T) {
 	if r, err := client.Run(ctx, "touch stalled-new"); err != nil || r.ExitCode != 0 {
 		t.Fatalf("create new file: %#v, %v", r, err)
 	}
-	sink := &stalledSink{release: make(chan struct{})}
+	sink := newStalledSink(false)
 	defer close(sink.release)
-	snapshotCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
-	start := time.Now()
-	err := client.Snapshot(snapshotCtx, sink)
+	snapshotCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	result := make(chan error, 1)
+	go func() { result <- client.Snapshot(snapshotCtx, sink) }()
+	// 本文を書き始めて止まってから取り消す。
+	sink.waitStalled(t)
 	stop()
-	if err == nil || errors.Is(err, ErrConnectionBroken) {
+	if err := waitSnapshot(t, result); err == nil || errors.Is(err, ErrConnectionBroken) {
 		t.Fatalf("snapshot to a stalled destination: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("snapshot waited %v for the stalled destination", elapsed)
 	}
 	// 受領しなかったので、無視対象にした新しいファイルは次のスナップショットから消える。
 	if r, err := client.Run(ctx, "echo stalled-new >> .gitignore"); err != nil || r.ExitCode != 0 {
@@ -909,5 +964,65 @@ func TestSnapshotStopsWaitingForStalledDestination(t *testing.T) {
 	}
 	if _, found := guestSnapshotFiles(t, ctx, client)["stalled-new"]; found {
 		t.Fatal("the guest committed a snapshot the host could not save")
+	}
+}
+
+// 要求を送る前に取り消されたスナップショットも、出力先の close を待ち続けない。
+func TestSnapshotDoesNotWaitForStalledCloseBeforeRequest(t *testing.T) {
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	sink := newStalledSink(true)
+	defer close(sink.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := make(chan error, 1)
+	go func() { result <- NewClient(host).Snapshot(ctx, sink) }()
+	if err := waitSnapshot(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled snapshot: %v", err)
+	}
+}
+
+// 本文の受信中に接続が切れたら、止まった出力先への保存を待たずに接続を手放す。
+func TestSnapshotReleasesBrokenConnectionWithoutWaitingForSave(t *testing.T) {
+	host, guest := net.Pipe()
+	defer host.Close()
+	guestErr := make(chan error, 1)
+	go func() {
+		guestErr <- func() error {
+			defer guest.Close()
+			if err := writeFrame(guest, frame{Operation: "ready", Version: protocolVersion}, nil); err != nil {
+				return err
+			}
+			if _, err := readFrame(guest); err != nil {
+				return err
+			}
+			// 宣言した大きさの半分だけ送って切る。
+			if err := writeHeader(guest, frame{Operation: "snapshot", Size: 32}); err != nil {
+				return err
+			}
+			var chunk [4 + 16]byte
+			chunk[3] = 16
+			_, err := guest.Write(chunk[:])
+			return err
+		}()
+	}()
+	client := NewClient(host)
+	sink := newStalledSink(false)
+	defer close(sink.release)
+	result := make(chan error, 1)
+	go func() { result <- client.Snapshot(context.Background(), sink) }()
+	sink.waitStalled(t)
+	if err := waitSnapshot(t, result); !errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("snapshot over a broken connection: %v", err)
+	}
+	if err := <-guestErr; err != nil {
+		t.Fatalf("fake guest: %v", err)
+	}
+	// ほかの操作は、接続のゲートで待たずに失敗を受け取る。
+	ready := make(chan error, 1)
+	go func() { ready <- client.Ready(context.Background()) }()
+	if err := waitSnapshot(t, ready); !errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("operation after the broken snapshot: %v", err)
 	}
 }

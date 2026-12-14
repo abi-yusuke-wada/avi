@@ -135,9 +135,15 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		archived[name] = true
 		included = append(included, name)
 	}
+	if omitNested {
+		if err := recheckVerificationSnapshot(ctx, top, log, included, versions, listed, previous, excludes); err != nil {
+			return nil, err
+		}
+	}
 	// 書き込まなかったパスは、受け取る側で削除として扱われる。列挙の後に親が
-	// 一時的に置き換わっていた場合に備えて最後にもう一度確かめ、その間に
-	// 現れていれば列挙からやり直す。なお無ければ、これまでどおり削除とする。
+	// 一時的に置き換わっていた場合に備えて、検証用の列挙し直しの後にも当たる
+	// 最後にもう一度確かめ、その間に現れていれば列挙からやり直す。なお無ければ、
+	// これまでどおり削除とする。
 	for _, name := range absent {
 		present, err := snapshotEntryPresent(root, name)
 		if err != nil {
@@ -145,11 +151,6 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		}
 		if present {
 			return nil, fmt.Errorf("snapshot %q appeared during the copy: %w", name, errHostChanged)
-		}
-	}
-	if omitNested {
-		if err := recheckVerificationSnapshot(ctx, top, log, included, versions, listed, previous, excludes); err != nil {
-			return nil, err
 		}
 	}
 	return included, ctx.Err()

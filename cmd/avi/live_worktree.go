@@ -165,16 +165,17 @@ func (w *liveWorktree) publish(ctx context.Context) error {
 // publishFinal は、終了時に VM の作業ファイルを手元へ反映する。反映しきれなかった
 // VM の版（競合として保留したものなど）があれば、その版を含むスナップショットを
 // 成果物の保存先に残す。changes.patch はこれより前に採取するので、その後に VM の
-// プロセスが変えた版はここにしかない。VM はこの後に破棄される。
-func (w *liveWorktree) publishFinal(ctx context.Context) error {
+// プロセスが変えた版はここにしかない。captured は、終了時の VM の作業ファイルを
+// 取得できたか。取得できなければ、呼び出し側は VM のディスクを残す。
+func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, err error) {
 	archive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := w.publishArchive(ctx, archive); err != nil {
-		return fmt.Errorf("%w; the final VM worktree is saved at %q", err, archive)
+		return true, fmt.Errorf("%w; the final VM worktree is saved at %q", err, archive)
 	}
-	return os.Remove(archive)
+	return true, os.Remove(archive)
 }
 
 func (w *liveWorktree) publishArchive(ctx context.Context, archive string) error {

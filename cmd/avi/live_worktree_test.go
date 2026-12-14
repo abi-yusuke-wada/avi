@@ -414,8 +414,8 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
-	if err := w.publishFinal(ctx); err != nil {
-		t.Fatal(err)
+	if captured, err := w.publishFinal(ctx); err != nil || !captured {
+		t.Fatalf("complete publication: captured %v, %v", captured, err)
 	}
 	if kept, err := filepath.Glob(filepath.Join(out, "guest-*.tar")); err != nil || len(kept) != 0 {
 		t.Fatalf("kept a snapshot after a complete publication: %v, %v", kept, err)
@@ -429,9 +429,9 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	err = w.publishFinal(ctx)
+	captured, err := w.publishFinal(ctx)
 	kept, globErr := filepath.Glob(filepath.Join(out, "guest-*.tar"))
-	if err == nil || globErr != nil || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) || !strings.Contains(err.Error(), "data.bin") {
+	if !captured || err == nil || globErr != nil || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) || !strings.Contains(err.Error(), "data.bin") {
 		t.Fatalf("expected the conflict and the kept snapshot: %v, %v, %v", err, kept, globErr)
 	}
 	want, wantErr := fileDigest(ctx, guest.archive)
@@ -441,6 +441,12 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
 		t.Fatalf("nonconflicting VM edit: %q, %v", data, err)
+	}
+
+	// 最後のスナップショットを取れなければ、呼び出し側に VM のディスクを残させる。
+	guest.archive = filepath.Join(scratch, "missing.tar")
+	if captured, err := w.publishFinal(ctx); captured || err == nil {
+		t.Fatalf("failed final snapshot: captured %v, %v", captured, err)
 	}
 }
 

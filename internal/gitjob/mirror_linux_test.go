@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -575,9 +576,14 @@ func TestPublishKeepsConcurrentRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	if err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), nil, io.Discard); err != nil {
-		t.Fatal(err)
+	// 公開名が消えたので、VM の版を反映済みとはせず保留させる。取り出したホストの
+	// 版は退避先に残し、その場所を知らせる。
+	err := publishExisting(ctx, dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), nil, io.Discard)
+	held, globErr := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
+	if !errors.Is(err, errHostChanged) || globErr != nil || len(held) != 1 || !strings.Contains(err.Error(), held[0]) {
+		t.Fatalf("expected a held removal with the recovery path: %v, %v, %v", err, held, globErr)
 	}
+	checkMirrorFile(t, filepath.Dir(held[0]), "version", "before")
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("concurrent deletion was lost: %v", err)
 	}
@@ -1111,6 +1117,32 @@ func TestWorktreeEntryReportsUnreadableParent(t *testing.T) {
 	}
 }
 
+// ホストの版を選んだファイルの有無を権限のために確かめられなければ、ないものとして
+// 扱わずエラーにする。共有の記録が消えると、そのファイルが検証から外れる。
+func TestHostEntryExistsReportsUnreadableParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, "locked/note", "shared")
+	locked := filepath.Join(dir, "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if exists, err := hostEntryExists(root, "locked/note"); err == nil {
+		t.Fatalf("unreadable file reported as present = %v without an error", exists)
+	}
+	if exists, err := hostEntryExists(root, "missing/note"); err != nil || exists {
+		t.Fatalf("missing file: present = %v, error = %v", exists, err)
+	}
+}
+
 // 検証用のスナップショットを作っている間に、親ディレクトリが入れ子のチェック
 // アウトになったら、その中のファイルは VM に送らない。
 func TestSnapshotWorktreeRechecksNestedCheckout(t *testing.T) {
@@ -1187,6 +1219,48 @@ func TestSnapshotWorktreeRechecksAddedFile(t *testing.T) {
 	}
 	if _, ok := readVerificationArchive(t, f, archive)["new_test.go"]; !ok {
 		t.Fatal("verification snapshot missed a file added during the copy")
+	}
+}
+
+// 検証用スナップショットに入れなかった追跡済みのファイルが、列挙し直している
+// 間に戻ったら、そのファイルなしで検証させず、スナップショットを作り直す。
+func TestSnapshotWorktreeRechecksRestoredTrackedFile(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "settings.json", "{}\n")
+	writeMirrorFile(t, f.repo, "z", "z")
+	f.git("add", "settings.json", "z")
+	f.start()
+	if err := os.Remove(filepath.Join(f.repo, "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(f.scratch, "verify.tar")
+	// tar を書き始めた後の ls-files、つまり列挙し直すときに、一度だけ戻す。
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"case \" $* \" in *\" ls-files \"*)\n" +
+		"\tif [ -s \"$AVI_TEST_ARCHIVE\" ] && [ ! -e \"$AVI_TEST_MARKER\" ]; then : > \"$AVI_TEST_MARKER\"; printf '{}\\n' > \"$AVI_TEST_TARGET\"; fi;;\n" +
+		"esac\n" +
+		"exec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(tools, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(tools, "restored")
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AVI_TEST_ARCHIVE", archive)
+	t.Setenv("AVI_TEST_MARKER", marker)
+	t.Setenv("AVI_TEST_TARGET", filepath.Join(f.repo, "settings.json"))
+	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the tracked file was not restored during the recheck: %v", err)
+	}
+	if _, ok := readVerificationArchive(t, f, archive)["settings.json"]; !ok {
+		t.Fatal("verification snapshot missed a tracked file restored during the recheck")
 	}
 }
 

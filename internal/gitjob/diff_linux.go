@@ -9,22 +9,21 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"syscall"
 )
 
 // DiffKeeping は Diff と同じだが、keep のうち作業ツリーに今もあるファイルを、
 // 無視対象になっていても差分に含める。
 func DiffKeeping(ctx context.Context, workdir, gitDir, commit string, keep []string, patch, log io.Writer) error {
-	return diff(ctx, workdir, gitDir, commit, patch, log, func(indexDir string, env []string) error {
-		return forceAdd(ctx, workdir, indexDir, env, keep, log)
+	return diff(ctx, workdir, gitDir, commit, patch, log, func(_ string, env []string) error {
+		return forceAdd(ctx, workdir, env, keep, log)
 	})
 }
 
 // forceAdd は、names のうち作業ツリーに通常ファイルかシンボリックリンクとして
 // あるものを、無視規則にかかわらず一時インデックスに加える。親ディレクトリの
 // シンボリックリンクの先や、入れ子のチェックアウトの中にあるものは加えない。
-func forceAdd(ctx context.Context, workdir, tempDir string, env, names []string, log io.Writer) error {
+func forceAdd(ctx context.Context, workdir string, env, names []string, log io.Writer) error {
 	if len(names) == 0 {
 		return nil
 	}
@@ -33,7 +32,6 @@ func forceAdd(ctx context.Context, workdir, tempDir string, env, names []string,
 		return err
 	}
 	defer root.Close()
-	env = append(env, "GIT_LITERAL_PATHSPECS=1")
 	for attempt := 1; ; attempt++ {
 		listed, err := presentWorktreeEntries(root, names)
 		if err != nil || len(listed) == 0 {
@@ -44,18 +42,18 @@ func forceAdd(ctx context.Context, workdir, tempDir string, env, names []string,
 			list.WriteString(name)
 			list.WriteByte(0)
 		}
-		// パスが多くてもコマンドラインの上限にかからないよう、ファイルで渡す。
-		pathspecs := filepath.Join(tempDir, "keep")
-		if err := os.WriteFile(pathspecs, list.Bytes(), 0o600); err != nil {
-			return err
-		}
-		err = runGit(ctx, workdir, env, log, log, "add", "--force", "--pathspec-from-file="+pathspecs, "--pathspec-file-nul")
+		// git add --force は、確かめた後にディレクトリに置き換わったパスの下の、
+		// 共有していない無視ファイルまで加える。update-index は無視規則を見ず、
+		// ディレクトリもたどらないので、一覧のパスだけを加える。パスが多くても
+		// コマンドラインの上限にかからないよう、標準入力で渡す。
+		err = runGitInput(ctx, workdir, env, &list, log, log, "update-index", "--add", "-z", "--stdin")
 		if err == nil || ctx.Err() != nil || attempt == forceAddAttempts {
 			return err
 		}
-		// 一覧を作った後に、VM のプロセスがファイルを消すと、git add は失敗する。
-		// 失敗した git add はインデックスを書き換えないので、消えたパスを除いて
-		// やり直す。消えたものがなければ、権限や I/O の失敗として返す。
+		// 一覧を作った後に、VM のプロセスがファイルを消すか、ディレクトリに
+		// 置き換えると、update-index は失敗する。失敗した update-index は
+		// インデックスを書き換えないので、使えなくなったパスを除いてやり直す。
+		// そのようなパスがなければ、権限や I/O の失敗として返す。
 		current, checkErr := presentWorktreeEntries(root, listed)
 		if checkErr != nil {
 			return errors.Join(err, checkErr)
