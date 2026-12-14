@@ -19,7 +19,7 @@ func TestMirrorReviewsLiteralDirenvDependencies(t *testing.T) {
 	writeMirrorFile(t, f.repo, "tools/settings", "source_env_if_exists './more'\n")
 	writeMirrorFile(t, f.repo, "tools/more", "# original\n")
 	f.start()
-	// Created by the editor after session start and ignored by Git.
+	// セッションの開始後にエディターが作り、Git が無視するファイル。
 	writeMirrorFile(t, f.repo, "tools/.envrc", "source_env ./settings\n")
 	writeMirrorFile(t, f.vm, "tools/more", "# proposed\n")
 	writeMirrorFile(t, f.vm, "notes", "ordinary change")

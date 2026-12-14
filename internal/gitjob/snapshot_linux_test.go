@@ -186,7 +186,7 @@ func TestSnapshotWorktreeOmitsPreviouslySharedGitlinkChildren(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "module/previous", "shared")
 	f.start()
-	// Gitlinks define a checkout boundary even before the submodule is initialized.
+	// Gitlink は、サブモジュールを初期化する前でも、チェックアウトの境界になる。
 	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
 	archive := filepath.Join(f.scratch, "verification.tar")
 	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
@@ -235,8 +235,8 @@ func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 	write(source, "tracked-ignored.txt", "keep tracked\n", 0o600)
 	git(source, "init", "--quiet", "--template=")
 	git(source, "add", "--force", "--all")
-	// Add a synthetic credential-path entry to the index using an existing
-	// Git object. The fixture never reads a matching filesystem path.
+	// 既存の Git オブジェクトを使い、認証情報のパスの項目をインデックスに加える。
+	// このフィクスチャーは、該当するファイルシステムのパスを読まない。
 	object := git(source, "hash-object", "tracked-ignored.txt")
 	git(source, "update-index", "--add", "--cacheinfo", "100644,"+object+",old.env")
 	git(source, "-c", "user.name=Avi test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
@@ -310,8 +310,8 @@ func TestSnapshotUsesFilteredWorkingTreeAsBaseline(t *testing.T) {
 }
 
 func TestSnapshotRoundTripWithGuestUmask(t *testing.T) {
-	// The VM worker has UMask=0077. Change this process-wide setting only
-	// in a subprocess dedicated to this test.
+	// VM のワーカーの UMask は 0077。プロセス全体に効く設定なので、このテスト
+	// 専用のサブプロセスでだけ変える。
 	if os.Getenv("AVI_TEST_GUEST_UMASK") != "1" {
 		cmd := exec.Command("sh", "-c", `umask 077 && exec "$@"`, "guest-test",
 			os.Args[0], "-test.run=^TestSnapshotRoundTripWithGuestUmask$")

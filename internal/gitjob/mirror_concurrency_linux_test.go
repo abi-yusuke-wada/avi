@@ -34,8 +34,8 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 			stagePattern := ".avi-held-*"
 			switch action {
 			case "add":
-				// Staging a symlink has no content reads. The first context
-				// check after it is staged is just before the public link.
+				// シンボリックリンクのステージでは、内容を読まない。ステージした
+				// 後の最初の context の確認は、公開名へリンクする直前に来る。
 				stagePattern = ".avi-sync-*"
 				if err := os.Symlink("other", filepath.Join(f.vm, name)); err != nil {
 					t.Fatal(err)
@@ -95,7 +95,8 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 	}
 }
 
-// retainedFiles returns the recovery files in dir that contain content.
+// retainedFiles は、dir の退避先にあるファイルのうち、中身が content のものを
+// 返す。
 func retainedFiles(t *testing.T, dir, content string) []string {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join(dir, ".avi-held-*", "*"))
@@ -151,7 +152,7 @@ func TestDiscardRollbackPreservesEditorWrites(t *testing.T) {
 		}
 		if !open {
 			save()
-			// Content can change without a distinguishable size or mtime.
+			// サイズや mtime で見分けられないまま、内容が変わることがある。
 			if err := os.Chtimes(saved, staged.ModTime(), staged.ModTime()); err != nil {
 				t.Fatal(err)
 			}

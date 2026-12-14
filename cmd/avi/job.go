@@ -96,7 +96,8 @@ func runJob(ctx context.Context, opts options, out string) (result jobResult, jo
 	}
 	checkout := filepath.Join(scratch, "checkout")
 	logger.Printf("checking out %q from %q in %q", opts.commit, opts.repo, checkout)
-	// Keep Avi's Git directory outside the agent's writable checkout.
+	// Avi の Git の管理ディレクトリは、エージェントが書き込めるチェックアウトの
+	// 外に置く。
 	gitDir := filepath.Join(scratch, "git")
 	result.Commit, err = gitjob.Checkout(ctx, opts.repo, opts.commit, checkout, gitDir, runLog)
 	if err != nil {

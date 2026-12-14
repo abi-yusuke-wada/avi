@@ -15,11 +15,12 @@ import (
 	"unicode/utf8"
 )
 
-// ErrReviewChanged means a pending pair changed before its diff could be saved.
+// ErrReviewChanged は、保留中の版の組が、差分を保存できる前に変わったことを
+// 表す。
 var ErrReviewChanged = errors.New("file changed since the conflict was reported")
 
-// WriteConflictDiff compares the worktree and VM versions last reported as
-// pending. Callers must discard the output on failure, including stale inputs.
+// WriteConflictDiff は、最後に保留と報告した作業ツリーの版と VM の版を比べる。
+// 失敗したら、入力が古くなっていた場合も含め、呼び出し側は出力を捨てること。
 func (m *Mirror) WriteConflictDiff(ctx context.Context, archive string, w io.Writer) error {
 	source, err := os.Open(archive)
 	if err != nil {
@@ -56,8 +57,8 @@ func (m *Mirror) WriteConflictDiff(ctx context.Context, archive string, w io.Wri
 }
 
 func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entry mirrorEntry, name, dir string, w io.Writer) error {
-	// Only fixed, regular files are inputs to git diff. Symlink targets
-	// are displayed separately so they can always be quoted safely.
+	// git diff に渡すのは、変わらない通常ファイルだけ。シンボリックリンクの指す
+	// 先は、いつでも安全に引用できるよう、別に表示する。
 	hostFile, err := os.OpenFile(filepath.Join(dir, "worktree"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
@@ -108,8 +109,8 @@ func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entr
 			return err
 		}
 	}
-	// Do not discover a repository above the scratch directory or use the
-	// user's diff helpers, attributes, configuration or pager.
+	// 作業用ディレクトリより上のリポジトリを探さず、利用者の diff の補助
+	// プログラム、属性、設定、ページャーも使わない。
 	parent, err := filepath.Abs(filepath.Dir(dir))
 	if err != nil {
 		return err
@@ -125,7 +126,7 @@ func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entr
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return nil // git diff --no-index returns 1 for differences.
+		return nil // git diff --no-index は差分があれば 1 を返す
 	}
 	return err
 }
@@ -180,7 +181,7 @@ func reviewText(ctx context.Context, name string) (bool, error) {
 		switch c {
 		case '\n', '\t':
 		case '\r':
-			// A CRLF is a normal line ending; a bare CR rewrites a terminal line.
+			// CRLF は普通の行末だが、単独の CR は端末の行を書き換える。
 			// 次のバイトを読めなければ、比較できなかったとして返す。
 			next, err := r.Peek(1)
 			if err != nil && !errors.Is(err, io.EOF) {

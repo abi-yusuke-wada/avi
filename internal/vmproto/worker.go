@@ -23,7 +23,7 @@ type guest struct {
 	root      string
 	checkout  string
 	baseline  string
-	flake     string // Explicit selection from the host. Empty detects a root flake per checkout.
+	flake     string // ホストが明示した選択。空なら、チェックアウトごとに直下の flake を探す。
 	log       io.Writer
 	published []string
 	// 送信したスナップショットに対する受領を待っている。sent は、そのスナップ
@@ -41,7 +41,7 @@ type diskSync struct {
 	err  error
 }
 
-// Worker runs in the guest and opens the dedicated virtio serial port.
+// Worker は、ゲストで動き、専用の virtio シリアルポートを開く。
 func Worker(ctx context.Context, devicePath string, log io.Writer) error {
 	port, err := os.OpenFile(devicePath, os.O_RDWR|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -132,8 +132,8 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) (err err
 			}
 		}
 		if g.awaitingReceipt {
-			// Requests are serialized, so this receipt belongs to exactly the
-			// snapshot just sent. A failed/partial receipt never advances it.
+			// 要求は順に処理するので、この受領は直前に送ったスナップショットの
+			// ものに限られる。失敗した受領や不完全な受領では、一覧を進めない。
 			g.awaitingReceipt = false
 			if request.Operation != "snapshot-receipt" || request.Size != 0 {
 				return fmt.Errorf("invalid snapshot receipt (operation %q, size %d)", request.Operation, request.Size)
@@ -144,8 +144,8 @@ func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) (err err
 			g.sent = nil
 			continue
 		}
-		// Consume an archive on the frame-reading goroutine. Once it is on
-		// disk the worker may read a cancel frame while the command runs.
+		// アーカイブは、フレームを読む goroutine で受け取る。ディスクに置いた後は、
+		// コマンドの実行中に取り消しのフレームを読める。
 		var archive string
 		if request.Operation == "verify" {
 			var localErr error
@@ -414,7 +414,7 @@ func (g *guest) run(ctx context.Context, checkout, command string) ([]byte, int,
 	}()
 	code, runErr := jobexec.Run(ctx, cmd, writer)
 	closeErr := writer.Close()
-	// A detached process can still have the output pipe open.
+	// 切り離されたプロセスが、出力のパイプをまだ開いていることがある。
 	_ = reader.SetReadDeadline(time.Now().Add(time.Second))
 	drainErr := <-drained
 	if errors.Is(drainErr, os.ErrDeadlineExceeded) {

@@ -63,8 +63,9 @@ func newClaudeSession(ctx context.Context, auth string) (*claudeSession, error) 
 	}, nil
 }
 
-// elfRuntime lists the executable's loader and shared objects so the host
-// sandbox can expose just these files, including for Nix-built Bubblewrap.
+// elfRuntime は、実行ファイルのローダーと共有オブジェクトを列挙する。ホストの
+// サンドボックスが、Nix でビルドした Bubblewrap の場合も含め、これらのファイル
+// だけを見せられるようにする。
 func elfRuntime(ctx context.Context, path string) ([]string, error) {
 	binary, err := elf.Open(path)
 	if err != nil {
@@ -91,7 +92,7 @@ func elfRuntime(ctx context.Context, path string) ([]string, error) {
 		}
 		return sharedLibraryPaths(loader, string(output)), nil
 	}
-	return nil, nil // A statically linked executable needs no runtime files.
+	return nil, nil // 静的リンクの実行ファイルは実行時のファイルを必要としない
 }
 
 func sharedLibraryPaths(loader, output string) []string {
@@ -101,7 +102,7 @@ func sharedLibraryPaths(loader, output string) []string {
 		if _, target, ok := strings.Cut(line, "=>"); ok {
 			line = target
 		}
-		// Loader output ends with an address in parentheses.
+		// ローダーの出力は、括弧で囲んだアドレスで終わる。
 		path := strings.TrimSpace(line)
 		if address := strings.LastIndex(path, " ("); address >= 0 {
 			path = path[:address]
@@ -115,8 +116,8 @@ func sharedLibraryPaths(loader, output string) []string {
 }
 
 func (c *claudeSession) command(ctx context.Context, args ...string) *exec.Cmd {
-	// Claude keeps its own native authentication on the host. Its mount
-	// namespace exposes only the CLI, a dedicated profile and the VM tools.
+	// Claude は、自身のネイティブの認証をホストで保持する。そのマウント名前空間に
+	// 見せるのは、CLI、専用のプロファイル、VM のツールだけ。
 	sandbox := []string{
 		"--unshare-all", "--share-net", "--die-with-parent",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -161,8 +162,8 @@ func (c *claudeSession) authenticate(ctx context.Context, stdin io.Reader, stdou
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) == "" {
 			return errors.New("ANTHROPIC_API_KEY is required with --auth api-key")
 		}
-		// The official interactive CLI approves a new API key before using it.
-		// This mode has a separate profile so subscription login cannot be used.
+		// 公式の対話型 CLI は、新しい API キーを使う前に承認する。このモードは
+		// 別のプロファイルを使うので、サブスクリプションのログインは使えない。
 		return nil
 	}
 	loggedIn, err := c.subscriptionStatus(ctx, stderr)

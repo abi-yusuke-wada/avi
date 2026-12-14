@@ -16,8 +16,8 @@ import (
 )
 
 func TestChatChecksAuthenticationBeforeReadingFirstMessage(t *testing.T) {
-	// The test executable is a native binary that rejects Bubblewrap flags.
-	// This gives us a failed authentication check without a running VM.
+	// テストの実行ファイルはネイティブのバイナリで、Bubblewrap のフラグを
+	// 受け付けない。これで、VM を動かさずに認証の確認を失敗させられる。
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

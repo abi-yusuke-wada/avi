@@ -140,7 +140,7 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 	if _, err := w.Run(ctx, "edit config"); err == nil || !strings.Contains(err.Error(), "create conflict review") {
 		t.Fatalf("expected unavailable review directory, got %v", err)
 	}
-	// Retrying an approval after a write failure must first show the review.
+	// 書き込みに失敗した後で承認をやり直したら、先にレビューを見せる必要がある。
 	w.out = out
 	if _, err = w.Resolve(ctx, name, false, "unpublished"); err == nil {
 		t.Fatal("accepted an unshown version")
@@ -165,8 +165,8 @@ func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
 		t.Fatalf("expected a distinct review of the new host version: %s", updated)
 	}
 	checkHost("editor save")
-	// Another tool publishes a new comparison before the earlier decision
-	// arrives. Neither choice may consume that newer conflict.
+	// 前の判断が届く前に、別のツールが新しい比較を公開する。どちらの選択も、
+	// その新しい競合を消費してはならない。
 	write(host, "newer editor save")
 	if _, err = w.Verify(ctx, ""); err == nil {
 		t.Fatal("expected the conflict check to report an updated review")
@@ -215,8 +215,8 @@ func (g worktreeTestGuest) Verify(_ context.Context, archive, cmd string) (vmpro
 	return g.verify(archive, cmd)
 }
 
-// The editor changes the production file while Claude writes a test. The test
-// must appear immediately, and verification must use the editor's version.
+// Claude がテストを書く間に、エディターが本体のファイルを変える。テストは
+// すぐに現れ、検証はエディターの版を使わなければならない。
 func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	ctx := context.Background()
 	root, tmp := t.TempDir(), t.TempDir()
@@ -343,8 +343,8 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 		t.Fatalf("recovery snapshot differs from the live VM: %v, %v", wantErr, gotErr)
 	}
 
-	// A second guest command changes ignore rules after publishing "test".
-	// Both the verification upload and the after-test comparison must keep it.
+	// 2 つめのゲストのコマンドが、"test" を公開した後で無視規則を変える。検証の
+	// アップロードとテスト後の比較のどちらも、それを残さなければならない。
 	write(vm, ".gitignore", "test\nprivate-cache\n")
 	guest.archive = filepath.Join(tmp, "ignore.tar")
 	if _, err := gitjob.SnapshotKeeping(ctx, vm, guest.archive, "HEAD", io.Discard, []string{"test"}); err != nil {

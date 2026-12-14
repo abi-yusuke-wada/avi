@@ -97,8 +97,8 @@ func TestCheckoutAndDiff(t *testing.T) {
 	}
 }
 
-// An agent can replace the checkout's .git, but Diff runs on the host with
-// the Git directory Avi created outside the checkout.
+// エージェントはチェックアウトの .git を置き換えられるが、Diff はホストで、
+// Avi がチェックアウトの外に作った Git の管理ディレクトリを使って動く。
 func TestDiffIgnoresAgentGitConfiguration(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

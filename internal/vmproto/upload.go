@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-// A verify request or snapshot response header declares the total unencoded
-// archive size. Each chunk has a four-byte length; zero aborts the transfer,
-// and reaching the total completes it. The next byte in either case begins a
-// normal frame. Keep local errors separate from a broken wire so later tools
-// can still use the connection.
+// 検証の要求とスナップショットの応答のヘッダーは、符号化前のアーカイブの総量を
+// 示す。各チャンクの先頭には 4 バイトの長さがあり、0 は転送の中断を表し、
+// 総量に達すると転送が終わる。どちらの場合も、次のバイトから通常のフレームが
+// 始まる。後続のツールが同じ接続を使えるよう、手元のエラーと接続の故障を分けて
+// 返す。
 func sendChunks(ctx context.Context, w io.Writer, src io.Reader, remaining int64) (sourceErr, wireErr error) {
 	buf := make([]byte, 4+chunkSize)
 	for remaining > 0 {
@@ -69,7 +69,7 @@ func readChunks(r io.Reader, dst io.Writer, remaining int64) (localErr, wireErr 
 		if _, err := io.ReadFull(r, buf[:n]); err != nil {
 			return sink.err, err
 		}
-		_, _ = sink.Write(buf[:n]) // sink.err reports a storage failure after draining.
+		_, _ = sink.Write(buf[:n]) // 保存の失敗は、読み終えた後に sink.err で返す。
 		remaining -= int64(n)
 	}
 	return sink.err, nil
@@ -81,7 +81,7 @@ func receiveVerifyArchive(r io.Reader, dir string, size int64) (path string, loc
 	}
 	file, err := os.CreateTemp(dir, "upload-")
 	if err != nil {
-		// Consume the declared chunks so the next host request stays aligned.
+		// ホストの次の要求の位置がずれないよう、宣言されたチャンクを読み切る。
 		localErr, wireErr = readChunks(r, io.Discard, size)
 		return "", errors.Join(err, localErr), wireErr
 	}

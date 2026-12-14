@@ -18,9 +18,9 @@ import (
 	"time"
 )
 
-// Snapshot archives the source repository's current working files, including
-// tracked files and unignored untracked files. Git metadata and recognized
-// credential paths are excluded. The source index and worktree are untouched.
+// Snapshot は、元のリポジトリの現在の作業ファイルを、追跡しているファイルと、
+// 無視対象でない未追跡のファイルを含めてアーカイブにする。Git のメタデータと、
+// 認証情報と分かるパスは除く。元のインデックスと作業ツリーには触れない。
 func Snapshot(ctx context.Context, dir, archivePath string, log io.Writer, excludeDirs ...string) error {
 	_, err := writeSnapshot(ctx, dir, archivePath, log, nil, excludeDirs, rejectNested)
 	return err
@@ -76,8 +76,8 @@ func HeldPaths(archive string) ([]string, error) {
 	}
 }
 
-// SnapshotWorktree includes files shared during this session even if they
-// became ignored since publication. It reads the current host versions.
+// SnapshotWorktree は、このセッションで共有したファイルを、公開の後に無視対象に
+// なっていても含める。読むのは現在のホストの版。
 func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error {
 	paths := make([]string, 0, len(m.published))
 	for name := range m.published {
@@ -107,9 +107,9 @@ func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error
 	}
 }
 
-// SnapshotKeeping also includes existing paths published in the previous snapshot.
-// On the first call, pass nil to seed the set from the VM's starting commit.
-// Use the returned manifest only after a successful export.
+// SnapshotKeeping は、前のスナップショットで公開したパスのうち、今もあるものも
+// 含める。最初の呼び出しでは nil を渡し、VM の開始時のコミットから集合を作る。
+// 返すマニフェストは、書き出しに成功してから使うこと。
 func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log io.Writer, previous []string) ([]string, error) {
 	if previous == nil {
 		list, err := gitOutput(ctx, dir, log, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", baseline)
@@ -125,8 +125,9 @@ func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log
 	return writeSnapshot(ctx, dir, archivePath, log, previous, nil, holdNested)
 }
 
-// An editor can save a file while it is being copied. That attempt fails with
-// errHostChanged; retry briefly so the caller gets a consistent archive.
+// コピーしている間に、エディターがファイルを保存することがある。その試みは
+// errHostChanged で失敗するので、少しだけやり直し、呼び出し側に一貫した
+// アーカイブを渡す。
 const snapshotAttempts = 3
 
 func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, previous, excludeDirs []string, policy nestedPolicy) ([]string, error) {
@@ -316,8 +317,8 @@ func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer,
 	return nil
 }
 
-// snapshotEntryPresent reports whether archiveFile would now find a file or
-// symlink to write. A new nested checkout also counts as a change.
+// snapshotEntryPresent は、archiveFile が今なら書き込むファイルかシンボリック
+// リンクを見つけるかを返す。新しい入れ子のチェックアウトも変化として数える。
 func snapshotEntryPresent(root *os.File, name string) (bool, error) {
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -342,7 +343,8 @@ func snapshotEntryPresent(root *os.File, name string) (bool, error) {
 	return !info.IsDir(), nil
 }
 
-// A session's scratch and artifact directories may be inside the worktree.
+// セッションの作業用ディレクトリと成果物のディレクトリは、作業ツリーの中に
+// あることがある。
 func snapshotExclusions(root string, dirs []string) ([]string, error) {
 	var excludes []string
 	for _, dir := range dirs {
@@ -385,7 +387,7 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	if err != nil {
 		return nil, nil, fmt.Errorf("list tracked files: %w", err)
 	}
-	// Respect global ignore rules while limiting this command to listing names.
+	// このコマンドには名前の列挙だけをさせつつ、グローバルな無視規則には従う。
 	list := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
 		"ls-files", "--others", "--exclude-standard", "-z")
 	list.Dir, list.Stderr = root, log
@@ -442,7 +444,7 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	names = make([]string, 0, len(files))
 	for name := range files {
 		if excludedFromSession(name, held) {
-			continue // Also covers a previous path in a deinitialized submodule.
+			continue // deinit したサブモジュールの中の以前のパスもこれで除く
 		}
 		if err := checkSnapshotPath(name); err != nil {
 			return nil, nil, err
@@ -457,14 +459,14 @@ func archivedMode(mode fs.FileMode) int64 {
 	return int64(0o600 | (mode.Perm() & 0o111))
 }
 
-// archiveFile returns the version it wrote, or nil if name is absent.
+// archiveFile は、書き込んだ版を返す。name がなければ nil を返す。
 func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name string) (fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil, nil // A tracked parent directory was removed or replaced.
+		return nil, nil // 追跡している親ディレクトリが消えたか置き換わった
 	}
 	if err != nil {
 		return nil, err
@@ -472,12 +474,12 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	if parent != root {
 		defer parent.Close()
 	}
-	// Resolve the final entry relative to the open directory without following
-	// symlinked ancestors, even if the host worktree changes during the copy.
+	// コピー中にホストの作業ツリーが変わっても、シンボリックリンクの祖先を
+	// たどらずに、開いたディレクトリからの相対で最後の項目を解決する。
 	source := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name))
 	info, err := os.Lstat(source)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil // A tracked file was removed from the worktree.
+		return nil, nil // 追跡しているファイルが作業ツリーから消えた
 	}
 	if err != nil {
 		return nil, err
@@ -489,8 +491,9 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	if parent == root {
 		return info, nil
 	}
-	// A nested checkout can appear, or the directory be replaced, while the
-	// file is being copied. Discard this archive and take a fresh snapshot.
+	// ファイルをコピーしている間に、入れ子のチェックアウトが現れたり、
+	// ディレクトリが置き換わったりすることがある。このアーカイブは捨て、
+	// スナップショットを取り直す。
 	current, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, errNestedCheckout) {
 		return nil, errHostChanged
@@ -513,11 +516,11 @@ func archiveFile(ctx context.Context, writer *tar.Writer, root *os.File, name st
 	return info, nil
 }
 
-// info is the version selected for this archive. If the entry is replaced
-// between Lstat and the open, discard the archive and list the worktree again.
+// info は、このアーカイブに選んだ版。Lstat から open までの間に項目が
+// 置き換わったら、アーカイブを捨てて、作業ツリーを一覧し直す。
 func archiveSnapshotEntry(ctx context.Context, writer *tar.Writer, source, name string, info fs.FileInfo) (bool, error) {
 	if info.IsDir() {
-		return false, nil // A tracked file was replaced with a directory.
+		return false, nil // 追跡しているファイルがディレクトリに置き換わった
 	}
 	switch {
 	case info.Mode()&os.ModeSymlink != 0:
@@ -560,7 +563,7 @@ func archiveSnapshotEntry(ctx context.Context, writer *tar.Writer, source, name 
 	}
 	if _, err := io.CopyN(writer, snapshotReader{ctx: ctx, reader: file}, opened.Size()); err != nil {
 		if errors.Is(err, io.EOF) {
-			return false, errHostChanged // The file was truncated during the copy.
+			return false, errHostChanged // コピー中にファイルが切り詰められた
 		}
 		return false, err
 	}
@@ -610,10 +613,10 @@ func checkCheckoutBoundary(dir *os.File) error {
 	return err
 }
 
-// RestoreSnapshot restores a snapshot into a new directory and commits the
-// imported contents as the baseline for a later Diff. Source history is not
-// needed to compare VM edits against the user's starting files. The caller
-// owns the checkout directory and removes it after use, including on error.
+// RestoreSnapshot は、スナップショットを新しいディレクトリに戻し、取り込んだ
+// 内容を、後の Diff の基準としてコミットする。VM の編集を利用者の開始時の
+// ファイルと比べるのに、元の履歴は要らない。チェックアウトのディレクトリは
+// 呼び出し側が持ち、エラーのときも含め、使い終えたら消す。
 func RestoreSnapshot(ctx context.Context, archivePath, checkout string, log io.Writer) (string, error) {
 	archive, err := os.Open(archivePath)
 	if err != nil {
@@ -673,8 +676,9 @@ func extractSnapshot(ctx context.Context, archive io.Reader, checkout string) er
 			return fmt.Errorf("unsupported archive entry type %d for %q", header.Typeflag, header.Name)
 		}
 	}
-	// Defer creating every symlink until files and directories are in place,
-	// so a symlink cannot redirect archive extraction to a different directory.
+	// シンボリックリンクがアーカイブの展開先を別のディレクトリへ向け直せない
+	// よう、シンボリックリンクはすべて、ファイルとディレクトリを置き終えてから
+	// 作る。
 	for _, link := range links {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -692,7 +696,7 @@ func extractSnapshotFile(reader io.Reader, destination string, mode fs.FileMode)
 		return err
 	}
 	if _, err = io.Copy(file, reader); err == nil {
-		// The worker's umask strips group and other execute bits at creation.
+		// ワーカーの umask は、作成時にグループとその他の実行ビットを落とす。
 		err = file.Chmod(fs.FileMode(archivedMode(mode)))
 	}
 	return errors.Join(err, file.Close())
@@ -713,8 +717,8 @@ func checkSnapshotLink(name, target string) error {
 	if target == "" || path.IsAbs(target) || resolved == ".." || strings.HasPrefix(resolved, "../") {
 		return fmt.Errorf("symlink target %q is outside the snapshot", target)
 	}
-	// A parent component after an ordinary component could traverse above
-	// the checkout if that earlier component is itself a symlink.
+	// 普通の要素の後に親を指す要素（..）があると、前の要素自体がシンボリック
+	// リンクなら、チェックアウトより上へたどれてしまう。
 	seenName := false
 	for _, part := range strings.Split(target, "/") {
 		switch part {

@@ -60,8 +60,8 @@ func readBody(r io.Reader, w io.Writer, size, limit int64) error {
 	return err
 }
 
-// A local destination may run out of space while a frame is being received.
-// Remember the failure and consume the rest so the next frame stays aligned.
+// フレームを受け取っている間に、手元の書き込み先の空きがなくなることがある。
+// 失敗を覚えておき、次のフレームの位置がずれないよう残りを読み切る。
 type drainingWriter struct {
 	dst io.Writer
 	err error

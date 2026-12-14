@@ -18,8 +18,8 @@ import (
 	"syscall"
 )
 
-// Mirror keeps the last VM version accepted for each working-tree file.
-// Its caller serializes operations.
+// Mirror は、作業ツリーのファイルごとに、最後に受け入れた VM の版を持つ。
+// 呼び出し側は、操作を順に行う。
 type Mirror struct {
 	// DirenvSearchStop は、作業ツリーの外の .envrc をたどるのをやめるディレクトリ。
 	// このディレクトリとそれより上の .envrc は見ない。空なら / までたどる。
@@ -33,13 +33,13 @@ type Mirror struct {
 	// 成果物の保存先などには入り、管理ディレクトリには入らない。
 	gitDirs   []string
 	base      map[string]fileVersion
-	published map[string]bool // Paths shared with the host, including untracked files later ignored.
+	published map[string]bool // ホストと共有したパス。後で無視対象になった未追跡のファイルも含む
 	pending   map[string]mirrorConflict
 	review    hostReviewPolicy
 }
 
 type fileVersion struct {
-	kind       byte // Zero denotes a missing file.
+	kind       byte // 0 はファイルがないことを表す
 	executable fs.FileMode
 	digest     [sha256.Size]byte
 	target     string
@@ -84,9 +84,9 @@ func NewMirror(ctx context.Context, dir, baselineArchive string, log io.Writer, 
 	return &Mirror{root: root, log: log, excludes: excludes, gitDirs: gitDirs, base: base, published: published, pending: make(map[string]mirrorConflict)}, nil
 }
 
-// A worktree's Git directory and its shared object/config directory can live
-// inside the worktree under ordinary names. Exclude both from either side of
-// a sync, including paths selected by a previous snapshot.
+// 作業ツリーの Git の管理ディレクトリと、オブジェクトや設定を収める共有の
+// ディレクトリは、普通の名前で作業ツリーの中に置かれることがある。前の
+// スナップショットが選んだパスも含め、同期のどちら側からも両方を除く。
 func repositoryExclusions(ctx context.Context, root string, log io.Writer, reserved []string) ([]string, error) {
 	gitDirs, err := gitDirExclusions(ctx, root, log)
 	if err != nil {
@@ -126,9 +126,9 @@ func (m *Mirror) refreshGitDirs(ctx context.Context) error {
 	return nil
 }
 
-// readMirrorArchive validates the complete input before any worktree changes.
-// The payload of each regular entry is contiguous in Avi's uncompressed tar.
-// Record its physical offset so changed files can be read directly afterward.
+// readMirrorArchive は、作業ツリーを変える前に入力全体を検証する。Avi の
+// 圧縮しない tar では、通常ファイルの項目の中身は連続している。その物理的な
+// 位置を記録し、変わったファイルを後から直接読めるようにする。
 func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[string]mirrorEntry, error) {
 	entries, held, err := readMirrorSnapshot(ctx, f, excludes)
 	if err == nil && len(held) != 0 {
@@ -144,8 +144,8 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 	if err != nil {
 		return nil, nil, err
 	}
-	// tar.Reader accepts EOF at a header boundary. A partial listing must not
-	// be interpreted as deletions; tar.Writer.Close emits two zero blocks.
+	// tar.Reader は、ヘッダーの境目での EOF を受け入れる。途中までの一覧を削除と
+	// 解釈してはならない。tar.Writer.Close は、0 のブロックを 2 つ書き出す。
 	var trailer [1024]byte
 	if info.Size() < int64(len(trailer)) || info.Size()%512 != 0 {
 		return nil, nil, errors.New("incomplete worktree snapshot")
@@ -172,8 +172,9 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 		if err := checkSnapshotPath(h.Name); err != nil {
 			return nil, nil, err
 		}
-		// tar.Reader expands sparse entries; their logical data is not a
-		// contiguous slice of the archive. Snapshot never emits these.
+		// tar.Reader は、スパースな項目を展開する。その論理的なデータは、
+		// アーカイブの連続した一部分ではない。Snapshot がこれを書き出すことは
+		// ない。
 		for key := range h.PAXRecords {
 			if strings.HasPrefix(key, "GNU.sparse.") || key == "SCHILY.realsize" {
 				return nil, nil, fmt.Errorf("sparse snapshot file %q is unsupported", h.Name)
@@ -223,8 +224,8 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 		}
 		entries[h.Name] = e
 	}
-	// Require the trailer immediately after the last entry. In particular,
-	// zero bytes inside a file cannot stand in for a missing trailer.
+	// 最後の項目の直後に終端のブロックを求める。特に、ファイルの中の 0 の
+	// バイトを、欠けた終端の代わりにはさせない。
 	trailerOffset := (payloadEnd + 511) / 512 * 512
 	if trailerOffset+int64(len(trailer)) != info.Size() {
 		return nil, nil, errors.New("invalid worktree snapshot trailer position")
@@ -243,15 +244,16 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 	return entries, held, ctx.Err()
 }
 
-// Apply installs completed VM changes in the host worktree without writing to
-// the Git index. A path with an overlapping local edit remains pending.
+// Apply は、完了した VM の変更を、Git のインデックスに書き込まずにホストの
+// 作業ツリーへ反映する。手元の編集と重なるパスは保留のままにする。
 func (m *Mirror) Apply(ctx context.Context, archive string) ([]string, error) {
 	conflicts, _, err := m.reconcile(ctx, archive, "", false)
 	return conflicts, err
 }
 
-// Resolve accepts a user decision for the exact host and VM versions observed
-// at the last conflict. Keep-host consumes only this VM change.
+// Resolve は、最後の競合で見たホストの版と VM の版そのものに対する、利用者の
+// 判断を受け付ける。ホストの版を残す選択（keepHost）が消費するのは、この VM の
+// 変更だけ。
 // VM の版を反映できたうえで知らせること（退避した版の場所など）は、notice に
 // 返す。その場合 err は nil で、選んだパスはもう保留されていない。
 func (m *Mirror) Resolve(ctx context.Context, archive, name string, keepHost bool) (pending []string, notice string, err error) {
@@ -274,7 +276,7 @@ func (m *Mirror) conflicts() []string {
 	return names
 }
 
-// DescribeConflict reports what happened on each side of a pending file.
+// DescribeConflict は、保留中のファイルのそれぞれの側で起きたことを返す。
 func (m *Mirror) DescribeConflict(name string) string {
 	c := m.pending[name]
 	change := func(v fileVersion) string {
@@ -302,10 +304,10 @@ func (m *Mirror) DescribeConflict(name string) string {
 	return description + ")"
 }
 
-// RequiresHostReview reports paths that host tools can execute without an
-// explicit action: direnv reevaluates Nix files and .envrc, and agent, editor,
-// dev container and Git hook settings can run commands. VM changes to these
-// paths are reported as conflicts instead of being reflected automatically.
+// RequiresHostReview は、name が、明示的な操作なしにホストのツールが実行しうる
+// パスかを返す。direnv は Nix のファイルと .envrc を評価し直し、エージェント、
+// エディター、dev container、Git フックの設定はコマンドを実行できる。これらの
+// パスへの VM の変更は、自動で反映せず、競合として報告する。
 func RequiresHostReview(name string) bool {
 	parts := strings.Split(strings.ToLower(name), "/")
 	// 保護するディレクトリの名前そのもの（シンボリックリンクなど）も対象にする。
@@ -390,10 +392,11 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		}
 		shared := guest.version.kind != 0
 		if keepHost {
-			// Keeping a private, ignored host file must never publish it
-			// to a later verification checkout. 公開済みのファイルは、後から
-			// 無視対象になって自動反映できなくなっても、実在する限り検証に含める。
-			// 有無を確かめられなければ、保留と共有の記録を変えずに戻る。
+			// ホストの無視対象の私的なファイルを残しても、後の検証用の
+			// チェックアウトにそれを決して公開してはならない。公開済みの
+			// ファイルは、後から無視対象になって自動反映できなくなっても、
+			// 実在する限り検証に含める。有無を確かめられなければ、保留と
+			// 共有の記録を変えずに戻る。
 			shared = false
 			if m.published[resolving] {
 				exists, err := hostEntryExists(root, resolving)
@@ -418,7 +421,7 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			names = append(names, name)
 		}
 	}
-	// Remove old entries before additions so file/directory replacements work.
+	// ファイルとディレクトリを置き換えられるよう、追加の前に古い項目を消す。
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	deletes := len(names)
 	for name, e := range want {
@@ -494,8 +497,8 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 var errHostChanged = errors.New("host path changed")
 var errRegularAncestor = fmt.Errorf("ancestor is a regular file: %w", errHostChanged)
 
-// mirrorParent pins every ancestor without traversing symlinks and refuses to
-// enter a nested checkout. The caller closes the result unless it is root.
+// mirrorParent は、シンボリックリンクをたどらずに祖先をすべて固定し、入れ子の
+// チェックアウトに入るのは拒む。呼び出し側は、結果が root でなければ閉じる。
 func mirrorParent(root *os.File, name string, create bool) (*os.File, error) {
 	parent := root
 	if path.Dir(name) == "." {
@@ -511,8 +514,8 @@ func mirrorParent(root *os.File, name string, create bool) (*os.File, error) {
 				err = e
 			}
 		}
-		// Linux reports ENOTDIR for both a file and a symlink with these
-		// flags. Only a confirmed regular file proves its child is absent.
+		// このフラグでは、Linux はファイルにもシンボリックリンクにも ENOTDIR を
+		// 返す。子がないと言えるのは、通常ファイルだと確かめられたときだけ。
 		if errors.Is(err, syscall.ENOTDIR) {
 			entry, statErr := os.Lstat(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), part))
 			if statErr == nil && entry.Mode().IsRegular() {
@@ -541,7 +544,7 @@ func (m *Mirror) observeHost(ctx context.Context, root *os.File, name string) (f
 	return m.observeHostTo(ctx, root, name, nil)
 }
 
-// observeHostTo optionally copies regular file contents as their version is checked.
+// observeHostTo は、通常ファイルの版を確かめながら、その中身を写すこともできる。
 func (m *Mirror) observeHostTo(ctx context.Context, root *os.File, name string, out io.Writer) (fileVersion, error) {
 	parent, err := m.eligibleParent(ctx, root, name)
 	var current fileVersion
@@ -617,7 +620,8 @@ func hostVersionTo(ctx context.Context, file string, out io.Writer) (fileVersion
 	if !sameHostVersion(opened, after) {
 		return v, 0, errHostChanged
 	}
-	// Editors can replace the directory entry while its old inode is open.
+	// 古い inode を開いている間に、エディターがディレクトリの項目を置き換える
+	// ことがある。
 	if err := stillHostVersion(file, opened); err != nil {
 		return v, 0, err
 	}
@@ -648,8 +652,9 @@ func stillHostVersion(name string, expected fs.FileInfo) error {
 }
 
 func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
-	// Git check-ignore consults both the current index (tracked files remain
-	// eligible) and the user's global, repository and per-directory ignores.
+	// git check-ignore は、現在のインデックス（追跡しているファイルは反映の
+	// 対象のまま）と、利用者のグローバル、リポジトリ、ディレクトリごとの
+	// 無視規則の両方を見る。
 	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "check-ignore", "--quiet", "--", "./"+name)
 	cmd.Dir, cmd.Stderr = m.root, m.log
 	for _, v := range os.Environ() {
@@ -685,7 +690,7 @@ func (m *Mirror) ignored(ctx context.Context, name string) (bool, error) {
 	return false, err
 }
 
-// indexGitlink reports whether one of names is a gitlink in the current index.
+// indexGitlink は、names のどれかが現在のインデックスで Gitlink かを返す。
 func (m *Mirror) indexGitlink(ctx context.Context, names []string) (bool, error) {
 	if len(names) == 0 {
 		return false, nil
@@ -709,9 +714,9 @@ func (m *Mirror) indexGitlink(ctx context.Context, names []string) (bool, error)
 	return false, nil
 }
 
-// hostEntryExists reports whether a regular file or symlink is at name,
-// regardless of ignore rules, without entering a nested checkout. It reports
-// absence only when it is certain; permission and I/O errors are returned.
+// hostEntryExists は、無視規則にかかわらず、入れ子のチェックアウトに入らずに、
+// name に通常ファイルかシンボリックリンクがあるかを返す。ないと返すのは確かな
+// ときだけで、権限や I/O のエラーはエラーとして返す。
 func hostEntryExists(root *os.File, name string) (bool, error) {
 	parent, err := mirrorParent(root, name, false)
 	// 親がない、ファイルやリンクに置き換わった、入れ子のチェックアウトの中にある、
@@ -735,8 +740,8 @@ func hostEntryExists(root *os.File, name string) (bool, error) {
 	return info.Mode().IsRegular() || info.Mode()&fs.ModeSymlink != 0, nil
 }
 
-// plainDirectoryAt reports whether name is a directory in the host worktree
-// that is not a nested checkout, without following symlinks.
+// plainDirectoryAt は、シンボリックリンクをたどらずに、name がホストの作業
+// ツリーにある、入れ子のチェックアウトではないディレクトリかを返す。
 func plainDirectoryAt(root *os.File, name string) bool {
 	parent, err := mirrorParent(root, name, false)
 	if err != nil {
@@ -748,8 +753,8 @@ func plainDirectoryAt(root *os.File, name string) bool {
 	return plainDirectory(parent, path.Base(name))
 }
 
-// plainDirectory reports whether name in parent is a directory that is not a
-// nested checkout. It does not follow a symlink.
+// plainDirectory は、parent の中の name が、入れ子のチェックアウトではない
+// ディレクトリかを返す。シンボリックリンクはたどらない。
 func plainDirectory(parent *os.File, name string) bool {
 	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
@@ -760,8 +765,8 @@ func plainDirectory(parent *os.File, name string) bool {
 	return checkCheckoutBoundary(dir) == nil
 }
 
-// eligibleParent checks the host's ignore and directory boundaries before
-// opening file contents. A nil parent means its directory does not exist yet.
+// eligibleParent は、ファイルの中身を開く前に、ホストの無視規則とディレクトリの
+// 境界を確かめる。親が nil なら、そのディレクトリはまだない。
 func (m *Mirror) eligibleParent(ctx context.Context, root *os.File, name string) (*os.File, error) {
 	if excludedFromSession(name, m.excludes) {
 		return nil, errHostChanged
@@ -892,8 +897,8 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		}
 		published = notice
 	}
-	// Publication used the pinned descriptor. If an editor moved its directory,
-	// the change landed there; leave the original worktree path pending.
+	// 公開には固定した記述子を使った。エディターがそのディレクトリを移して
+	// いたら、変更は移動先に入っている。元の作業ツリーのパスは保留のままにする。
 	if err := checkMirrorParent(root, name, parent); err != nil {
 		if published != nil {
 			// 退避先は、移動した後の親ディレクトリの場所で示してある。保留したうえで
@@ -949,7 +954,7 @@ func (m *Mirror) checkBeforePublishing(ctx context.Context, root *os.File, name 
 }
 
 func checkMirrorParent(root *os.File, name string, pinned *os.File) error {
-	// Reopen the root by name as the worktree itself may also have moved.
+	// 作業ツリー自体も移動したかもしれないので、ルートを名前で開き直す。
 	publicRoot, err := os.OpenFile(root.Name(), syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
 		return errHostChanged
@@ -982,8 +987,8 @@ func checkMirrorParent(root *os.File, name string, pinned *os.File) error {
 	return nil
 }
 
-// Prepare a sibling of the destination for atomic publication. Each operation
-// uses the pinned parent directly, including cleanup if copying fails.
+// 公開先の隣に、不可分に公開するためのファイルを用意する。各操作は、コピーに
+// 失敗したときの後始末も含め、固定した親を直接使う。
 func stageMirrorFile(ctx context.Context, dir string, current fileVersion, perm fs.FileMode, want mirrorEntry, contents *os.File) (string, error) {
 	if want.version.kind == tar.TypeSymlink {
 		var nonce [16]byte
@@ -1014,8 +1019,9 @@ func stageMirrorFile(ctx context.Context, dir string, current fileVersion, perm 
 	return f.Name(), nil
 }
 
-// Remove only newly empty directories of a deleted file, deepest first.
-// Rmdir leaves symlinks and directories containing any host-only file intact.
+// 消したファイルのディレクトリのうち、新たに空になったものだけを、深い順に
+// 消す。Rmdir は、シンボリックリンクと、ホストにしかないファイルを含む
+// ディレクトリには手を付けない。
 func pruneEmptyParents(root *os.File, name string) {
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 		p, err := mirrorParent(root, dir, false)

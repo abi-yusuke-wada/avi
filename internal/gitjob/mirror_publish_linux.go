@@ -22,11 +22,11 @@ type checkedHostFile struct {
 	keepBackup bool
 }
 
-// Pin the inode so its number cannot be reused, hash it before touching its
-// public name, and hold a read lease so an editor with a writable descriptor
-// cannot lose subsequent writes to an unlinked inode.
+// inode を固定して、その番号を使い回させない。公開名に触れる前にハッシュを
+// 取る。読み取りリースを持ち、書き込み用の記述子を持つエディターが、その後の
+// 書き込みを、名前の外れた inode に書いて失うことがないようにする。
 func pinHostVersion(ctx context.Context, dest string, expected fileVersion, perm fs.FileMode) (*checkedHostFile, error) {
-	const oPath = 0x200000 // Linux O_PATH, not exported by syscall on amd64
+	const oPath = 0x200000 // Linux の O_PATH。amd64 では syscall が提供しない
 	flags := syscall.O_RDONLY | syscall.O_NONBLOCK
 	if expected.kind == tar.TypeSymlink {
 		flags = oPath
@@ -54,8 +54,8 @@ func pinHostVersion(ctx context.Context, dest string, expected fileVersion, perm
 		case errors.Is(err, syscall.EAGAIN):
 			err = fmt.Errorf("host file is open for writing: %w", errHostChanged)
 		case err != nil:
-			// Filesystems without leases can still sync. Keep the old
-			// inode at a local recovery path in case a writer still has it.
+			// リースのないファイルシステムでも同期はできる。書き込む側がまだ
+			// 開いている場合に備えて、古い inode を手元の退避先に残す。
 			checked.keepBackup, err = true, nil
 		}
 	}
@@ -70,8 +70,8 @@ func pinHostVersion(ctx context.Context, dest string, expected fileVersion, perm
 }
 
 func readLease(f *os.File) error {
-	// The lease is held only until publication completes. Route short-lived
-	// break notifications to a normally ignored signal instead of SIGIO.
+	// リースを持つのは公開が終わるまでだけ。短い間のリース解除の通知は、SIGIO
+	// ではなく、通常は無視されるシグナルへ送る。
 	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_SETSIG, uintptr(syscall.SIGWINCH)); e != 0 {
 		return e
 	}
@@ -81,7 +81,7 @@ func readLease(f *os.File) error {
 	return nil
 }
 
-// Rename changes ctime, but preserves the inode, size, mode and mtime.
+// リネームで ctime は変わるが、inode、サイズ、モード、mtime は変わらない。
 func sameMovedFile(checked, current fs.FileInfo) bool {
 	return os.SameFile(checked, current) && checked.Mode() == current.Mode() &&
 		checked.Size() == current.Size() && checked.ModTime().Equal(current.ModTime())
@@ -116,11 +116,10 @@ func leaseBreakPending(f *os.File) bool {
 	return e == 0 && lease != syscall.F_RDLCK
 }
 
-// Open the recovery slot on the same filesystem through the pinned parent.
-// Never remove a nonempty recovery directory; its contents may belong to an
-// editor that saved between our validation and publication. confirm runs after
-// publication; if it fails, the host version is restored in the pinned
-// directory before anything is discarded.
+// 退避先の枠は、固定した親を通して、同じファイルシステムに開く。空でない
+// 退避先のディレクトリは決して消さない。中身は、こちらの確認から公開までの
+// 間に保存したエディターのものかもしれない。confirm は公開の後に動く。失敗
+// したら、何かを捨てる前に、固定したディレクトリにホストの版を戻す。
 func publishExisting(ctx context.Context, dest, visibleDir string, checked *checkedHostFile, staged string, stagedDigest [sha256.Size]byte, confirm func() error, log io.Writer) error {
 	dir, err := os.MkdirTemp(path.Dir(dest), ".avi-held-")
 	if err != nil {
@@ -158,8 +157,9 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 		}
 	}
 	if !exchanged {
-		// For deletion, or on a filesystem without exchange, capture the
-		// actual entry. A regular slot prevents moving a directory into it.
+		// 削除のとき、または交換を使えないファイルシステムでは、実際の項目を
+		// 取り出す。通常ファイルの枠を置き、ディレクトリを移し込めないように
+		// する。
 		if err := os.WriteFile(saved, nil, 0600); err != nil {
 			return err
 		}
@@ -221,8 +221,8 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 	}
 	if err != nil {
 		if exchanged || linked {
-			// Swap back without throwing away a second save. If the editor
-			// deleted the destination, keep the deletion and the displaced file.
+			// 2 度目の保存を捨てずに戻す。エディターが公開先を消していたら、その
+			// 削除と、公開先から退けたファイルを残す。
 			visible, statErr := os.Lstat(dest)
 			if statErr != nil || !sameMovedFile(stagedInfo, visible) {
 				return retained(err, "destination changed again; earlier host file retained at %q after %v", held("version"), err)
@@ -323,10 +323,10 @@ func rollbackLink(ctx context.Context, vm, saved, dest string, held func(string)
 	return cause
 }
 
-// rollbackExchange swaps the host version captured in saved back to dest, then
-// decides from the version that swap actually captured. If an editor saved
-// again just before the swap, that save returns to dest and the first host
-// version stays at the recovery path. It returns cause after a clean rollback.
+// rollbackExchange は、saved に取り出したホストの版を dest へ交換で戻し、その
+// 交換で実際に取り出した版から判断する。交換の直前にエディターが保存し直して
+// いたら、その保存を dest に戻し、最初のホストの版は退避先に残す。きれいに
+// 巻き戻せたら cause を返す。
 func rollbackExchange(ctx context.Context, saved, dest string, held func(string) string, staged, first fs.FileInfo, digest [sha256.Size]byte, cause error) error {
 	if undo := exchangePaths(saved, dest); undo != nil {
 		return retained(cause, "host file retained at %q after %v; restoring it: %v", held("version"), cause, undo)
@@ -381,8 +381,9 @@ func restoreNewerSave(saved, dest string, held func(string) string, first fs.Fil
 	return retained(cause, "newer editor save restored; earlier host file retained at %q after %v", held("version"), cause)
 }
 
-// A user might have opened the briefly visible VM file for an in-place save
-// before rollback. Retain its inode if that cannot be ruled out.
+// 巻き戻す前に、一時的に見えていた VM のファイルを、利用者がその場で上書き
+// 保存するために開いたかもしれない。その可能性を排除できなければ、inode を
+// 残す。
 func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, digest [sha256.Size]byte) error {
 	var leased *os.File
 	if staged.Mode().IsRegular() {
@@ -395,8 +396,8 @@ func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, dige
 			return err
 		}
 		leased = f
-		// A writer may have saved and closed just before we took the lease.
-		// Compare the leased inode itself, and keep the lease through unlink.
+		// リースを取る直前に、書き込む側が保存して閉じたかもしれない。リースを
+		// 持つ inode 自体を比べ、unlink まではリースを持ち続ける。
 		current, err := f.Stat()
 		if err != nil {
 			return err
@@ -426,8 +427,9 @@ func discardRollback(ctx context.Context, saved string, staged fs.FileInfo, dige
 	return os.Remove(saved)
 }
 
-// Go's frozen syscall package lacks Renameat2 on amd64. Both paths here
-// are absolute. Other architectures use the capture + no-replace path.
+// Go の凍結された syscall パッケージには、amd64 では Renameat2 がない。ここで
+// 渡す 2 つのパスは、どちらも絶対パス。ほかのアーキテクチャでは、取り出して
+// から置き換えずにリンクする経路を使う。
 func exchangePaths(a, b string) error {
 	var number uintptr
 	switch runtime.GOARCH {

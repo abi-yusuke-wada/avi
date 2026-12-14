@@ -71,7 +71,7 @@ func serveMCP(ctx context.Context, conn io.ReadWriter, runner vmToolRunner, log 
 			return err
 		}
 		if len(request.ID) == 0 {
-			// MCP notifications do not get responses.
+			// MCP の通知には応答しない。
 			continue
 		}
 		result, rpcErr := vmToolRequest(ctx, request, runner, log)

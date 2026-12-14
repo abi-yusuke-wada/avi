@@ -212,8 +212,9 @@ func TestMirrorLeavesRedirectedIgnoredAndNestedPathsAlone(t *testing.T) {
 	}
 }
 
-// An editor saves by renaming its new contents into place as the old inode is
-// being hashed. A conflict check must observe that directory-entry change.
+// 古い inode のハッシュを取っている間に、エディターが新しい内容をリネームで
+// 置いて保存する。競合の確認は、そのディレクトリの項目の変化に気づかなければ
+// ならない。
 func TestHostVersionDetectsAtomicEditorSave(t *testing.T) {
 	root := t.TempDir()
 	writeMirrorFile(t, root, "source", "before")
@@ -788,8 +789,8 @@ func TestMirrorRetainsWritesThroughOpenDescriptor(t *testing.T) {
 	if slices.Equal(pending, []string{"open"}) {
 		checkMirrorFile(t, f.repo, "open", "base edited later")
 	} else {
-		// A filesystem without leases publishes the VM file and retains the
-		// old inode for writers in a host-only recovery directory.
+		// リースのないファイルシステムでは、VM のファイルを公開し、書き込む側の
+		// ために、古い inode をホストだけの退避先のディレクトリに残す。
 		held, err := filepath.Glob(filepath.Join(f.repo, ".avi-held-*", "version"))
 		if len(pending) != 0 || err != nil || len(held) != 1 {
 			t.Fatalf("open writer not preserved: pending=%v held=%v err=%v", pending, held, err)
@@ -811,7 +812,7 @@ func TestMirrorRejectsTruncatedSnapshotBeforeDeletingHostFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The zero-filled final entry resembles a trailer after truncation.
+	// 切り詰めた後は、0 で埋まった最後の項目が終端のように見える。
 	if err := os.Truncate(archive, info.Size()-1024); err != nil {
 		t.Fatal(err)
 	}

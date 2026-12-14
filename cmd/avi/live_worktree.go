@@ -22,26 +22,26 @@ type liveGuest interface {
 	Verify(context.Context, string, string) (vmproto.Result, error)
 }
 
-// The VM tool bridge serializes requests. Each completed command publishes
-// its file changes before Claude receives the result, including failed commands.
+// VM のツールの中継は、要求を順に処理する。完了したコマンドは、失敗した
+// ものも含め、Claude が結果を受け取る前にファイルの変更を手元へ反映する。
 type liveWorktree struct {
 	guest    liveGuest
 	mirror   *gitjob.Mirror
 	scratch  string
 	out      string
-	reviewID string // Basename of the published artifact for the current conflicts.
+	reviewID string // 現在の競合について公開した成果物のベース名
 }
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
 	if w.mirror.HasConflicts() {
-		// A manual edit in the user's editor may already have resolved it.
-		// Otherwise hold the next VM command until the user chooses a version.
+		// 利用者がエディターで手作業で編集して、すでに解消しているかもしれない。
+		// そうでなければ、利用者が版を選ぶまで次の VM のコマンドを保留する。
 		if _, err := w.publish(ctx); err != nil {
 			return vmproto.Result{}, err
 		}
 	}
 	result, err := w.guest.Run(ctx, command)
-	// A command that consumes its entire budget may still have made edits.
+	// 持ち時間をすべて使い切ったコマンドも、編集をしているかもしれない。
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	note, publishErr := w.publish(publishCtx)
@@ -50,8 +50,8 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
-	// Keep the pre-verification VM snapshot on the artifact filesystem until
-	// the upload finishes. It can still be recovered if the VM disconnects.
+	// 検証の前に取った VM のスナップショットは、アップロードが終わるまで成果物の
+	// ファイルシステムに置いておく。VM との接続が切れても、そこから取り戻せる。
 	guestArchive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
 		return vmproto.Result{}, err
@@ -87,8 +87,8 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	if err != nil || ctx.Err() != nil {
 		return result, errors.Join(err, ctx.Err())
 	}
-	// The editor can save again while tests run in the independent checkout.
-	// Only report a current result if the tested inputs still match.
+	// 独立したチェックアウトでテストを動かす間に、エディターが再び保存しうる。
+	// テストした入力が今も一致する場合だけ、現在の結果として報告する。
 	current := filepath.Join(dir, "after-tests.tar")
 	if err := w.mirror.SnapshotWorktree(ctx, current); err != nil {
 		return result, fmt.Errorf("recheck worktree after verification: %w", err)
@@ -132,8 +132,8 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{}, fmt.Errorf("no pending conflict for %q", path)
 	}
 	if w.reviewID == "" || reviewID != w.reviewID {
-		// A publication can replace the pending versions between the user's
-		// decision and the tool call. Show the current review before retrying.
+		// 利用者の判断からツールの呼び出しまでの間に、反映によって保留中の版が
+		// 置き換わることがある。やり直す前に、現在のレビューを見せる。
 		_, err := w.publish(ctx)
 		return vmproto.Result{}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), err)
 	}
@@ -145,8 +145,8 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	pending, notice, resolveErr := w.mirror.Resolve(ctx, archive, path, keepHost)
 	review, reviewErr := w.conflictReview(ctx, archive, pending)
 	if errors.Is(reviewErr, gitjob.ErrReviewChanged) {
-		// Resolve checked one path. A different pending file may also have
-		// changed while the user was reading the previous comparison.
+		// Resolve が確かめたのは 1 つのパスだけ。利用者が前の比較を読んでいる
+		// 間に、保留中の別のファイルも変わったかもしれない。
 		review, reviewErr = w.applyAndReview(ctx, archive)
 	}
 	if resolveErr != nil {
@@ -246,8 +246,8 @@ func (w *liveWorktree) conflictReview(ctx context.Context, archive string, paths
 	if err := errors.Join(err, file.Close()); err != nil {
 		return "", fmt.Errorf("write conflict review: %w", err)
 	}
-	// Keep each version at its own path so an earlier message continues
-	// to identify exactly the comparison it showed to the user.
+	// 版ごとに別のパスに置き、前のメッセージが、利用者に見せた比較をそのまま
+	// 指し続けるようにする。
 	digest, err := fileDigest(ctx, file.Name())
 	if err != nil {
 		return "", fmt.Errorf("read conflict review: %w", err)

@@ -8,10 +8,11 @@ import (
 	"path/filepath"
 )
 
-// sandboxedTest runs the job's test with Bubblewrap. The agent can edit the
-// checkout, including the test itself, so the test gets the same boundary as
-// the agent: no network, no writes outside the checkout, and no view of the
-// user's home, sockets under /run or /var, or Windows drives under /mnt.
+// sandboxedTest は、ジョブのテストを Bubblewrap で動かす。エージェントは
+// テスト自体を含めてチェックアウトを編集できるので、テストにもエージェントと
+// 同じ境界を設ける。ネットワークはなく、チェックアウトの外には書き込めず、
+// 利用者のホーム、/run や /var の下のソケット、/mnt の下の Windows のドライブも
+// 見えない。
 func sandboxedTest(checkout, gitDir string, test []string) (*exec.Cmd, error) {
 	if len(test) == 0 {
 		return nil, errors.New("missing test command")
@@ -38,12 +39,13 @@ func sandboxedTest(checkout, gitDir string, test []string) (*exec.Cmd, error) {
 		"--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
 	}
-	// Expose Nix packages and system profiles individually. Runtime state
-	// under /nix/var includes the host daemon socket even on a read-only mount.
+	// Nix のパッケージとシステムのプロファイルは、個別に見せる。/nix/var の下の
+	// 実行時の状態には、読み取り専用でマウントしても、ホストのデーモンの
+	// ソケットが含まれる。
 	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/nix/store", "/nix/var/nix/profiles/default", "/run/current-system"} {
 		args = append(args, "--ro-bind-try", dir, dir)
 	}
-	// The checkout's .git points here. Use only the path created by runJob.
+	// チェックアウトの .git はここを指す。runJob が作ったパスだけを使う。
 	args = append(args, "--ro-bind", gitDir, gitDir, "--bind", checkout, checkout, "--chdir", checkout, "--")
 	cmd := exec.Command(bwrap, append(args, test...)...)
 	cmd.Dir = checkout

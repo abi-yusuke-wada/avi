@@ -12,10 +12,10 @@ import (
 	"time"
 )
 
-// Checkout creates a detached checkout at a new, caller-owned workdir. Its Git
-// directory is the new gitDir outside the workdir, so an agent editing the
-// workdir cannot change the configuration that Diff later runs with. The
-// caller removes both directories after the job, including on setup failure.
+// Checkout は、呼び出し側が持つ新しい workdir に、HEAD を切り離したチェック
+// アウトを作る。Git の管理ディレクトリは workdir の外の新しい gitDir なので、
+// workdir を編集するエージェントは、後で Diff が使う設定を変えられない。
+// 呼び出し側は、準備に失敗した場合も含め、ジョブの後に両方のディレクトリを消す。
 func Checkout(ctx context.Context, source, revision, workdir, gitDir string, log io.Writer) (string, error) {
 	// git init はチェックアウトの中で動くので、相対パスの gitDir をそこから解決
 	// し直してしまう。呼び出し元から見たパスのまま渡せるよう、絶対パスにする。
@@ -59,9 +59,10 @@ func Checkout(ctx context.Context, source, revision, workdir, gitDir string, log
 	return commit, nil
 }
 
-// Diff writes the final working tree changes against commit, including new
-// nonignored files. A temporary index leaves the checkout's index untouched.
-// A nonempty gitDir is used instead of whatever .git the workdir contains.
+// Diff は、commit に対する作業ツリーの最終的な変更を、無視対象でない新しい
+// ファイルも含めて書き出す。一時インデックスを使うので、チェックアウトの
+// インデックスには触れない。gitDir が空でなければ、workdir にある .git が
+// 何であれ、代わりに gitDir を使う。
 func Diff(ctx context.Context, workdir, gitDir, commit string, patch, log io.Writer) error {
 	return diff(ctx, workdir, gitDir, commit, patch, log, nil)
 }
@@ -124,7 +125,7 @@ func repositoryEnv(workdir, gitDir string) []string {
 	return []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workdir}
 }
 
-// runGit ignores the caller's GIT_ variables; env supplies the ones to use.
+// runGit は、呼び出し元の GIT_ 変数を無視する。使う変数は env で渡す。
 func runGit(ctx context.Context, dir string, env []string, stdout, stderr io.Writer, args ...string) error {
 	return runGitInput(ctx, dir, env, nil, stdout, stderr, args...)
 }

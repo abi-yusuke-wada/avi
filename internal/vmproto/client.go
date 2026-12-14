@@ -16,11 +16,11 @@ import (
 
 const commandCancelGrace = 4 * time.Second
 
-// ErrConnectionBroken means the guest stream is no longer usable, including
-// for a final snapshot or patch.
+// ErrConnectionBroken は、ゲストとの通信がもう使えないことを表す。終了時の
+// スナップショットやパッチの取得にも使えない。
 var ErrConnectionBroken = errors.New("guest connection lost")
 
-// Client exchanges sequential requests with one guest worker.
+// Client は、1 つのゲストのワーカーと要求を順にやり取りする。
 type Client struct {
 	conn   net.Conn
 	gate   chan struct{}
@@ -99,7 +99,7 @@ func (c *Client) EditsOnDisk() bool {
 	return !c.unsynced.Load()
 }
 
-// Verify runs a command against a disposable checkout of the supplied worktree.
+// Verify は、渡された作業ツリーの使い捨てのチェックアウトでコマンドを実行する。
 func (c *Client) Verify(ctx context.Context, hostArchive, command string) (Result, error) {
 	file, size, err := openArchive(hostArchive)
 	if err != nil {
@@ -122,10 +122,10 @@ func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Re
 	return Result{Output: output.String(), ExitCode: code}, errors.Join(ctx.Err(), err)
 }
 
-// Snapshot closes the destination on every path. A successful close is part
-// of the receipt that commits the exported paths to the guest's manifest.
-// If the destination stalls until ctx ends, Snapshot returns without waiting
-// for it, and the stalled write and close finish in the background.
+// Snapshot は、どの経路でも出力先を閉じる。閉じるのに成功したことも受領の
+// 条件で、受領によって、送ったパスがゲストの一覧に確定する。出力先が ctx の
+// 終わりまで止まっていたら、Snapshot は待たずに戻り、止まった書き込みと close は
+// 後ろで終わる。
 func (c *Client) Snapshot(ctx context.Context, w io.WriteCloser) error {
 	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive, w.Close)
 	return err
@@ -158,7 +158,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 	err = c.useConn(ctx, func() error {
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
-			// Give the worker time to terminate a timed-out command and reply.
+			// 期限を過ぎたコマンドをワーカーが終わらせ、応答するための時間を残す。
 			if remaining > 3*time.Second {
 				remaining -= 3 * time.Second
 			}
@@ -185,8 +185,8 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			return nil
 		}
 		if request.Operation == "verify" {
-			// Finish the in-flight chunk, then send an abort marker if canceled.
-			// A write failure beyond the grace period is a transport failure.
+			// 取り消されたら、送信中のチャンクを送り終えてから中断の印を送る。
+			// 猶予を過ぎても書き込めなければ、接続の故障とする。
 			err := c.commandIO(ctx, func() error {
 				return c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace))
 			}, func() error {
@@ -268,8 +268,8 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			return nil
 		}
 		sink.err = errors.Join(localErr, saveErr, ctx.Err())
-		// The complete response is drained. Give this short receipt its own
-		// deadline so even a canceled caller can decline it and retry later.
+		// 応答は読み切った。短い受領には専用の期限を設け、取り消された呼び出し側でも
+		// 受領を断り、後でやり直せるようにする。
 		if err := c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace)); err != nil {
 			return err
 		}
@@ -304,7 +304,7 @@ func (c *Client) useConn(ctx context.Context, operation func() error) error {
 		if ctx.Err() != nil {
 			err = errors.Join(ctx.Err(), err)
 		}
-		// A failed transfer may have consumed only part of a frame.
+		// 失敗した転送は、フレームの一部しか読んでいないかもしれない。
 		c.broken = errors.Join(ErrConnectionBroken, err)
 		_ = c.conn.Close()
 		return c.broken
@@ -329,8 +329,8 @@ func (c *Client) withDeadline(ctx context.Context, operation func() error) error
 }
 
 func (c *Client) finishRun(ctx context.Context, receive func() error) error {
-	// Drain the command's response even if its caller has canceled. A
-	// complete exchange leaves the connection available to collect a patch.
+	// 呼び出し側が取り消しても、コマンドの応答は読み切る。やり取りを終えれば、
+	// 接続はパッチの取得に使える。
 	return c.commandIO(ctx, func() error {
 		if err := c.conn.SetDeadline(time.Now().Add(commandCancelGrace)); err != nil {
 			return err

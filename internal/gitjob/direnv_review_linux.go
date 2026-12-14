@@ -130,7 +130,7 @@ func (m *Mirror) newEnvrcScan(ctx context.Context) (*envrcScan, error) {
 	return s, m.scanTree(ctx, s, ".")
 }
 
-// sortedNames returns the .envrc names found by the scan.
+// sortedNames は、走査で見つけた .envrc の名前を返す。
 func (s *envrcScan) sortedNames() []string {
 	names := make([]string, 0, len(s.names))
 	for name := range s.names {
@@ -140,7 +140,7 @@ func (s *envrcScan) sortedNames() []string {
 	return names
 }
 
-// scanTree records dir and everything below it.
+// scanTree は、dir とその下のすべてを記録する。
 func (m *Mirror) scanTree(ctx context.Context, s *envrcScan, dir string) error {
 	subdirs, err := m.scanDir(ctx, s, dir)
 	if err != nil {
@@ -154,8 +154,8 @@ func (m *Mirror) scanTree(ctx context.Context, s *envrcScan, dir string) error {
 	return nil
 }
 
-// scanDir reads one directory. It records the directory's state from before
-// the read and the .envrc directly in it, and returns its subdirectories.
+// scanDir は、ディレクトリを 1 つ読む。読む前のディレクトリの状態と、その直下の
+// .envrc を記録し、サブディレクトリを返す。
 func (m *Mirror) scanDir(ctx context.Context, s *envrcScan, dir string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -406,7 +406,7 @@ func traceDir(dir string) (string, []string) {
 	return current, visited
 }
 
-// lstatHostFile returns nil when name or one of its directories is absent.
+// lstatHostFile は、name か、その上のディレクトリのどれかがなければ nil を返す。
 func lstatHostFile(root *os.File, name string) (fs.FileInfo, error) {
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -427,9 +427,10 @@ func lstatHostFile(root *os.File, name string) (fs.FileInfo, error) {
 
 const maxEnvrcSize = 64 << 10
 
-// Recognize only direct direnv source directives with literal relative paths.
-// Any other shell program can compute filenames or execute arbitrary project
-// files, so its dependencies are the entire worktree. Never evaluate it here.
+// 認めるのは、direnv の読み込みの指令を、リテラルの相対パスで直接書いたもの
+// だけ。それ以外のシェルのプログラムは、ファイル名を計算したり、プロジェクトの
+// 任意のファイルを実行したりできるので、依存先は作業ツリー全体とする。ここで
+// 評価することは決してしない。
 var literalSource = regexp.MustCompile(`^source_env(?:_if_exists)?[ \t]+("[a-zA-Z0-9_./-]+"|'[a-zA-Z0-9_./-]+'|[a-zA-Z0-9_./-]+)(?:[ \t]+#.*)?$`)
 
 // direnvReview は、ホストの direnv が読み込みうるファイルを調べ、VM の変更を
@@ -445,8 +446,8 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 			todo = append(todo, name)
 		}
 	}
-	// Most projects have just a root .envrc. If it's dynamic (for example
-	// use flake), decide immediately without walking ignored build trees.
+	// たいていのプロジェクトには、最上位の .envrc が 1 つあるだけ。それが動的なら
+	// （たとえば use flake）、無視対象のビルドツリーをたどらずに、すぐに決める。
 	todo = append(todo, ".envrc")
 	for dir := path.Dir(m.root); dir != m.DirenvSearchStop; dir = path.Dir(dir) {
 		outside = append(outside, path.Join(dir, ".envrc"))
@@ -464,8 +465,9 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 			return hostReviewPolicy{all: true}, nil
 		}
 		if len(todo) == 0 && len(outside) == 0 {
-			// Ignored and untracked .envrc files on the host can load tracked
-			// code. Session artifacts and Git's own directories are separate.
+			// ホストにある無視対象や未追跡の .envrc も、追跡しているコードを
+			// 読み込みうる。セッションの成果物と Git 自身のディレクトリは、
+			// 別に扱う。
 			// 一覧はキャッシュせず、毎回取り直す。キャッシュすると、ホストで追加された
 			// .envrc を見落とす。
 			scan, err := m.newEnvrcScan(ctx)
@@ -545,9 +547,9 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 			continue
 		}
 		seen[name] = true
-		// An approved dependency can also be redirected by replacing a
-		// directory on its path. A VM symlink requires a fresh review even
-		// when its target is a different ordinary file in this worktree.
+		// 承認した依存先も、経路上のディレクトリを置き換えれば、別の場所へ
+		// 向け直せる。VM のシンボリックリンクは、指す先がこの作業ツリーの別の
+		// 通常ファイルでも、改めて確認を求める。
 		for part := name; part != "."; part = path.Dir(part) {
 			p.paths[part] = true
 			if v := want[part].version; v.kind == tar.TypeSymlink && v != m.base[part] {
@@ -568,8 +570,9 @@ func (m *Mirror) direnvReview(ctx context.Context, root, archive *os.File, want 
 		}
 		p.observed = append(p.observed, observedHostFile{name: name, info: info})
 		sources := []string{hostText}
-		// Include proposed scripts: approving an .envrc later must not
-		// silently authorize another file already published in this batch.
+		// 提案されたスクリプトも含める。後で .envrc を承認したときに、今回
+		// まとめてすでに公開した別のファイルまで、黙って認めることになっては
+		// ならない。
 		if e, exists := want[name]; exists && e.version != m.base[name] {
 			if e.version.kind != tar.TypeReg || e.size > maxEnvrcSize {
 				return hostReviewPolicy{all: true}, nil
@@ -634,7 +637,7 @@ func (m *Mirror) sessionName(root *os.File, file, resolved string) (string, bool
 	return name, true
 }
 
-// inNestedCheckout reports whether name is inside a nested checkout.
+// inNestedCheckout は、name が入れ子のチェックアウトの中にあるかを返す。
 func inNestedCheckout(root *os.File, name string) bool {
 	parent, err := openSnapshotParent(root, name)
 	if err == nil && parent != root {
@@ -643,9 +646,9 @@ func inNestedCheckout(root *os.File, name string) bool {
 	return errors.Is(err, errNestedCheckout)
 }
 
-// An absent optional source is still a protected path if it is created later.
-// Anything we cannot inspect safely (including symlinks) needs full review.
-// The returned info identifies the version read, or is nil for an absent file.
+// 任意の読み込み先は、今なくても、後で作られたときのために確認の対象のパスの
+// ままにする。安全に調べられないもの（シンボリックリンクを含む）は、全件の確認が
+// 要る。返す info は読んだ版を表し、ファイルがなければ nil。
 func readHostEnvrc(root *os.File, name string) (string, fs.FileInfo, bool) {
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -660,8 +663,8 @@ func readHostEnvrc(root *os.File, name string) (string, fs.FileInfo, bool) {
 	return readEnvrcFile(fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(name)))
 }
 
-// readEnvrcFile reads a regular direnv file. A missing file or directory is
-// reported as absent; any other problem requires full review.
+// readEnvrcFile は、direnv が読む通常ファイルを読む。ファイルやディレクトリが
+// なければ、ないものとして返す。それ以外の問題があれば、全件の確認が要る。
 func readEnvrcFile(file string) (string, fs.FileInfo, bool) {
 	selected, err := os.Lstat(file)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {

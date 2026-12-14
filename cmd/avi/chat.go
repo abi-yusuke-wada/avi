@@ -180,8 +180,8 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		}
 		jobErr = errors.Join(jobErr, err)
 	}()
-	// Save the review artifact first, even if an interrupted tool left edits
-	// to publish or the final worktree transfer times out.
+	// 中断されたツールが反映すべき編集を残していても、終了時の作業ツリーの転送が
+	// 時間切れになっても、レビュー用の成果物を先に保存する。
 	defer func() {
 		patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
@@ -208,9 +208,9 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	return claude.chat(ctx, prompt, stdin, stdout, stderr)
 }
 
-// readLine reads one byte at a time so input after the first line, such as a
-// multiline paste, stays in the terminal for Claude Code. Passing the original
-// file keeps Claude's standard input a terminal.
+// readLine は、1 バイトずつ読み、複数行の貼り付けなど、最初の行より後の入力を
+// Claude Code のために端末に残す。元のファイルを渡せば、Claude の標準入力は
+// 端末のままになる。
 func readLine(r io.Reader) (string, error) {
 	var line []byte
 	var b [1]byte

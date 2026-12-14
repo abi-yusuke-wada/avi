@@ -116,9 +116,9 @@ func presentWorktreeEntries(root *os.File, names []string) ([]string, error) {
 	return present, nil
 }
 
-// worktreeEntry reports whether name is a regular file or symlink reached
-// without following symlinked directories or entering a nested checkout. A
-// missing entry is not an error; a permission error is.
+// worktreeEntry は、シンボリックリンクのディレクトリをたどらず、入れ子の
+// チェックアウトにも入らずにたどり着いた name が、通常ファイルかシンボリック
+// リンクかを返す。項目がないのはエラーではないが、権限のエラーはエラーとする。
 func worktreeEntry(root *os.File, name string) (bool, error) {
 	parent, err := openSnapshotParent(root, name)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, errNestedCheckout) {

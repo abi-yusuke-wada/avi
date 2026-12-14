@@ -25,7 +25,7 @@ import (
 func TestSessionSelectsFlakeFromCommandCheckout(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	// Print the requested flake relative to the command checkout.
+	// 要求された flake を、コマンドのチェックアウトからの相対パスで表示する。
 	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nprintf 'flake%s' \"${5#path:\"$PWD\"}\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestOpenArchiveRejectsFIFO(t *testing.T) {
 			t.Fatalf("open FIFO: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		// Wake the reader so a regression does not leak a blocked goroutine.
+		// 回帰があっても止まった goroutine を残さないよう、読み手を起こす。
 		f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
 		if err == nil {
 			f.Close()
@@ -229,7 +229,7 @@ func TestGuestSession(t *testing.T) {
 		if err != nil || len(roots) != 1 {
 			t.Fatalf("guest roots: %v, %v", roots, err)
 		}
-		// Make upload creation fail for this request only.
+		// この要求でだけ、アップロード先を作れないようにする。
 		original := roots[0]
 		moved := original + "-saved"
 		if err := os.Rename(original, moved); err != nil {
@@ -356,7 +356,7 @@ func TestGuestSession(t *testing.T) {
 			t.Fatalf("unwritable result destination: %v", err)
 		}
 	})
-	// Recover the same edits after the host has freed space for artifacts.
+	// ホストが成果物の空きを確保した後に、同じ編集を取り出せる。
 	var patch bytes.Buffer
 	if err := client.Patch(ctx, &patch); err != nil {
 		t.Fatal(err)
@@ -366,7 +366,7 @@ func TestGuestSession(t *testing.T) {
 	}
 
 	t.Run("worktree snapshot and verification", func(t *testing.T) {
-		// The baseline file remains present even if the first command untracks it.
+		// 最初のコマンドが追跡から外しても、基準のファイルは残る。
 		result, err := client.Run(ctx, "git rm --cached code.txt && printf 'ignored.tmp\\ncode.txt\\n' > .gitignore && touch ignored.tmp && echo added > new.txt")
 		if err != nil || result.ExitCode != 0 {
 			t.Fatalf("add working files: %#v, %v", result, err)
@@ -379,8 +379,8 @@ func TestGuestSession(t *testing.T) {
 			t.Fatal("snapshot included an ignored artifact")
 		}
 
-		// Ignore rules cannot turn a published file into a deletion. After an
-		// actual deletion the file is untracked again and normal ignores apply.
+		// 無視の規則で、公開済みのファイルを削除扱いにはできない。実際に削除した
+		// 後は、未追跡のファイルに戻り、通常の無視の規則が当てはまる。
 		for _, step := range []struct {
 			command string
 			present bool
@@ -696,7 +696,7 @@ func TestWorkerKeepsCheckoutOnBrokenVerifyUpload(t *testing.T) {
 	if err := writeHeader(&requests, frame{Operation: "verify", Size: 123, Command: "true"}); err != nil {
 		t.Fatal(err)
 	}
-	requests.WriteByte(0) // Only the first byte of the chunk header reached the guest.
+	requests.WriteByte(0) // チャンクのヘッダーの最初の 1 バイトだけがゲストに届いた。
 	port := struct {
 		io.ReadCloser
 		io.Writer

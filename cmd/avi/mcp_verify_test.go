@@ -117,7 +117,7 @@ func TestMCPRejectsInvalidToolArguments(t *testing.T) {
 }
 
 func TestClaudeChatLetsUserApproveConflictResolution(t *testing.T) {
-	// Capture the exact Claude CLI argument vector passed through Bubblewrap.
+	// Bubblewrap を通して渡す Claude CLI の引数の並びを、そのまま記録する。
 	capture := filepath.Join(t.TempDir(), "capture")
 	if err := os.WriteFile(capture, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0700); err != nil {
 		t.Fatal(err)

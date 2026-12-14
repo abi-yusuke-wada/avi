@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// VM owns one disposable guest and its host-side worker connection.
+// VM は、使い捨てのゲスト 1 つと、ホスト側のワーカーとの接続を持つ。
 type VM struct {
 	Conn net.Conn
 
@@ -27,9 +27,9 @@ type VM struct {
 	proxy   *httpsProxy
 }
 
-// Start boots a guest and connects to its virtio-serial socket. The caller
-// consumes the worker's readiness message and closes the VM even if the job is
-// canceled. Keeping the guest alive after cancellation permits patch recovery.
+// Start は、ゲストを起動し、その virtio-serial のソケットに接続する。呼び出し側は、
+// ワーカーの準備完了のメッセージを読み、ジョブが取り消されても VM を閉じる。
+// 取り消しの後もゲストを動かしておくと、パッチを取り出せる。
 func Start(ctx context.Context, launcher, worker string, log io.Writer) (*VM, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -105,7 +105,7 @@ func (vm *VM) connect(ctx context.Context, socket string) (net.Conn, error) {
 	}
 }
 
-// Close stops QEMU and removes its overlay, worker image, and host sockets.
+// Close は、QEMU を止め、そのオーバーレイ、ワーカーのイメージ、ホストのソケットを消す。
 func (vm *VM) Close() error {
 	if err := vm.stop(); err != nil {
 		return err
@@ -243,8 +243,8 @@ func (vm *VM) stop() error {
 		vm.proxy = nil
 	}
 	if vm.process != nil {
-		// The launcher execs QEMU. Stop the whole process group to include any
-		// helpers QEMU started for guest network connections.
+		// ランチャーは QEMU を exec する。ゲストの通信のために QEMU が起動した
+		// 補助プロセスも含めて止めるよう、プロセスグループごと止める。
 		err := syscall.Kill(-vm.process.Pid, syscall.SIGKILL)
 		if err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("stop VM process group: %w", err)

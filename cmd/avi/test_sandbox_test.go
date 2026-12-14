@@ -11,7 +11,7 @@ import (
 )
 
 func TestJobTestSandboxConfiguration(t *testing.T) {
-	// Constructing the command must be testable even on hosts without Bubblewrap.
+	// Bubblewrap のないホストでも、コマンドの組み立てを試せる必要がある。
 	tools := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tools, "bwrap"), nil, 0700); err != nil {
 		t.Fatal(err)
