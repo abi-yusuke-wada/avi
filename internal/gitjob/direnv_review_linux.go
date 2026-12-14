@@ -239,33 +239,53 @@ func (d dirState) unchanged(info fs.FileInfo) bool {
 // refreshEnvrcScan は、前回から状態が変わったディレクトリだけを読み直す。
 // 別のディレクトリに置き換わったものは、その下をたどり直す。
 func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
-	var changed []string
+	type change struct {
+		dir  string
+		info fs.FileInfo
+		err  error
+	}
+	var changed []change
 	for dir, state := range s.dirs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		info, err := os.Lstat(filepath.Join(m.root, dir))
 		if err != nil || !state.unchanged(info) {
-			changed = append(changed, dir)
+			changed = append(changed, change{dir, info, err})
 		}
 	}
-	// 親を先に読み直す。
-	slices.Sort(changed)
-	for _, dir := range changed {
-		state, recorded := s.dirs[dir]
-		if !recorded {
-			continue // 親を読み直したときに、記録から外れた。
-		}
-		info, err := os.Lstat(filepath.Join(m.root, dir))
-		if err != nil || !state.sameDirectory(info) {
-			s.forget(dir)
-			if err == nil && info.IsDir() {
-				if err := m.scanTree(ctx, s, dir); err != nil {
-					return err
-				}
+	// 親を先に見る。消えたか置き換わったディレクトリ（gone）の下は、その記録を
+	// まとめて外すので、個別には見ない。
+	slices.SortFunc(changed, func(a, b change) int { return strings.Compare(a.dir, b.dir) })
+	gone := make(map[string]bool)
+	var rescan, reread []string
+	for _, c := range changed {
+		switch {
+		case underAny(gone, c.dir):
+		case errors.Is(c.err, fs.ErrNotExist) || errors.Is(c.err, syscall.ENOTDIR):
+			gone[c.dir] = true
+		case c.err != nil:
+			// 消えたとは言えない。記録を残して読めないディレクトリとし、
+			// verifyEnvrcSet に、作業ツリーを走査し直したポリシーを求めさせる。
+			s.unreadable[c.dir] = true
+		case !s.dirs[c.dir].sameDirectory(c.info):
+			gone[c.dir] = true
+			if c.info.IsDir() {
+				rescan = append(rescan, c.dir)
 			}
-			continue
+		default:
+			reread = append(reread, c.dir)
 		}
+	}
+	if err := s.forget(ctx, gone); err != nil {
+		return err
+	}
+	for _, dir := range rescan {
+		if err := m.scanTree(ctx, s, dir); err != nil {
+			return err
+		}
+	}
+	for _, dir := range reread {
 		subdirs, err := m.scanDir(ctx, s, dir)
 		if err != nil {
 			return err
@@ -281,26 +301,48 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 	return nil
 }
 
-// forget removes dir and everything below it from the scan.
-func (s *envrcScan) forget(dir string) {
-	below := func(name string) bool {
-		return dir == "." || name == dir || strings.HasPrefix(name, dir+"/")
+// forget は、gone のディレクトリとその下を、走査の記録から外す。多くの
+// ディレクトリが消えても、記録を一度だけたどる。
+func (s *envrcScan) forget(ctx context.Context, gone map[string]bool) error {
+	if len(gone) == 0 {
+		return nil
+	}
+	for _, records := range []map[string]bool{s.names, s.unreadable} {
+		for name := range records {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if underAny(gone, name) {
+				delete(records, name)
+			}
+		}
 	}
 	for name := range s.dirs {
-		if below(name) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if underAny(gone, name) {
 			delete(s.dirs, name)
 		}
 	}
-	for name := range s.unreadable {
-		if below(name) {
-			delete(s.unreadable, name)
+	return nil
+}
+
+// underAny は、name が dirs のどれか（作業ツリーの直下を表す "." を含む）か、
+// その下にあるかを返す。
+func underAny(dirs map[string]bool, name string) bool {
+	if len(dirs) == 0 {
+		return false
+	}
+	if dirs["."] {
+		return true
+	}
+	for ; name != "."; name = path.Dir(name) {
+		if dirs[name] {
+			return true
 		}
 	}
-	for name := range s.names {
-		if below(name) {
-			delete(s.names, name)
-		}
-	}
+	return false
 }
 
 // lstatOutside は、作業ツリーの外のファイルの情報を返す。ないときは nil。

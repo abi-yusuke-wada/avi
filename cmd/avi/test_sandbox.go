@@ -28,6 +28,12 @@ func sandboxedTest(checkout, gitDir string, test []string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
+	// git init --separate-git-dir は、チェックアウトの .git にシンボリックリンクを
+	// たどった先のパスを書く。TMPDIR がリンクを含んでも、そのパスにマウントする。
+	gitDir, err = filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve job Git directory: %w", err)
+	}
 	args := []string{
 		"--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",

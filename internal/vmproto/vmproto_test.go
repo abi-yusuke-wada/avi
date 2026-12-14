@@ -808,3 +808,106 @@ func TestSyncFilesystem(t *testing.T) {
 		t.Fatal("expected an error for a missing checkout")
 	}
 }
+
+// ディスクへの書き出しが遅れても、コマンドの応答は期限までに返し、接続を保つ。
+// 書き出しを確かめられなかったことはホストに伝える。
+func TestRunRespondsBeforeSlowDiskSync(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	snapshot := hostEditSnapshot(t, ctx)
+	release := make(chan struct{})
+	original := syncFilesystem
+	syncFilesystem = func(dir string) error {
+		<-release
+		return original(dir)
+	}
+	t.Cleanup(func() { syncFilesystem = original })
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !client.EditsOnDisk() {
+		t.Fatal("no command has run yet")
+	}
+	// ワーカーの持ち時間は、ホストの期限から3秒を引いた1秒。
+	runCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+	result, err := client.Run(runCtx, "echo edited > note")
+	stop()
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("command with a slow disk: %#v, %v", result, err)
+	}
+	if client.EditsOnDisk() {
+		t.Fatal("reported the command's edits on disk before the guest wrote them")
+	}
+	close(release)
+	if r, err := client.Run(ctx, "cat note"); err != nil || r.Output != "edited\n" {
+		t.Fatalf("next command on the same connection: %#v, %v", r, err)
+	}
+	if !client.EditsOnDisk() {
+		t.Fatal("a completed disk write was not reported")
+	}
+}
+
+// stalledSink は、release が閉じられるまで書き込みを止める出力先。
+type stalledSink struct{ release chan struct{} }
+
+func (s *stalledSink) Write(data []byte) (int, error) {
+	<-s.release
+	return len(data), nil
+}
+
+func (s *stalledSink) Close() error { return nil }
+
+// 出力先への保存が止まっても、スナップショットは要求の期限で戻り、接続を保つ。
+// 保存を確かめられなかったスナップショットは受領しない。
+func TestSnapshotStopsWaitingForStalledDestination(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	snapshot := hostEditSnapshot(t, ctx)
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "touch stalled-new"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("create new file: %#v, %v", r, err)
+	}
+	sink := &stalledSink{release: make(chan struct{})}
+	defer close(sink.release)
+	snapshotCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+	start := time.Now()
+	err := client.Snapshot(snapshotCtx, sink)
+	stop()
+	if err == nil || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("snapshot to a stalled destination: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("snapshot waited %v for the stalled destination", elapsed)
+	}
+	// 受領しなかったので、無視対象にした新しいファイルは次のスナップショットから消える。
+	if r, err := client.Run(ctx, "echo stalled-new >> .gitignore"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("ignore new file: %#v, %v", r, err)
+	}
+	if _, found := guestSnapshotFiles(t, ctx, client)["stalled-new"]; found {
+		t.Fatal("the guest committed a snapshot the host could not save")
+	}
+}

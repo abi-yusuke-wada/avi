@@ -1,6 +1,7 @@
 package gitjob
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -317,6 +318,80 @@ func TestEnvrcScanRereadsOnlyChangedDirectories(t *testing.T) {
 	}
 	if !scan.names["dir7/sub/.envrc"] || !scan.names["dir3/new/deep/.envrc"] || scan.reads > 4 {
 		t.Fatalf("found %v after rereading %d of %d directories", scan.sortedNames(), scan.reads, full)
+	}
+}
+
+// 消えたディレクトリや置き換わったディレクトリの記録は、まとめて外す。置き換わった
+// ディレクトリの下はたどり直す。外している間もキャンセルを確かめる。
+func TestEnvrcScanForgetsRemovedDirectoriesTogether(t *testing.T) {
+	original := racySlack
+	racySlack = 20 * time.Millisecond
+	t.Cleanup(func() { racySlack = original })
+	f := newMirrorFixture(t)
+	for i := range 10 {
+		writeMirrorFile(t, f.repo, fmt.Sprintf("gone%d/sub/.envrc", i), "# removed\n")
+	}
+	writeMirrorFile(t, f.repo, "replaced/sub/file", "x")
+	f.start()
+	time.Sleep(100 * time.Millisecond)
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	for i := range 10 {
+		if err := os.RemoveAll(filepath.Join(f.repo, fmt.Sprintf("gone%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(f.repo, "replaced")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "replaced/other/.envrc", "# new\n")
+	if err := f.mirror.refreshEnvrcScan(f.ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	for _, records := range []map[string]bool{scan.names, scan.unreadable} {
+		for name := range records {
+			if strings.HasPrefix(name, "gone") || name == "replaced/sub" {
+				t.Fatalf("kept a record of removed %q", name)
+			}
+		}
+	}
+	for name := range scan.dirs {
+		if strings.HasPrefix(name, "gone") || name == "replaced/sub" {
+			t.Fatalf("kept a record of removed directory %q", name)
+		}
+	}
+	if !scan.names["replaced/other/.envrc"] {
+		t.Fatalf("missed .envrc in a replaced directory: %v", scan.sortedNames())
+	}
+	canceled, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if err := scan.forget(canceled, map[string]bool{"replaced": true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("forget after cancellation: %v", err)
+	}
+}
+
+// 再検査で、消えたとは言えないエラーが出たディレクトリは、記録を消さずに読めない
+// ものとして扱う。公開の前の確認は、作業ツリーを走査し直したポリシーを求める。
+func TestEnvrcScanKeepsDirectoryWithUncertainError(t *testing.T) {
+	f := newMirrorFixture(t)
+	f.start()
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// NUL を含むパスの Lstat は EINVAL で失敗する。I/O エラーの代わりに使う。
+	const bad = "bad\x00dir"
+	scan.dirs[bad] = dirState{}
+	scan.names[bad+"/.envrc"] = true
+	f.mirror.review = hostReviewPolicy{paths: map[string]bool{}, scan: scan, listed: scan.sortedNames()}
+	if err := f.mirror.verifyEnvrcSet(f.ctx); !errors.Is(err, errDirenvChanged) {
+		t.Fatalf("verification with an uncertain directory: %v", err)
+	}
+	if _, kept := scan.dirs[bad]; !kept || !scan.unreadable[bad] || !scan.names[bad+"/.envrc"] {
+		t.Fatalf("records after an uncertain error: dir kept %v, unreadable %v, names %v", kept, scan.unreadable[bad], scan.sortedNames())
 	}
 }
 

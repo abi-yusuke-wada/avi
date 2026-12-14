@@ -132,6 +132,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		cancelBoot()
 		return err
 	}
+	client := vmproto.NewClient(vm.Conn)
 	// VM の編集をパッチとして保存できなかったら、VM のディスクを消さずに残す。
 	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
 	// 切れても、そこから編集を取り出せる。
@@ -142,18 +143,22 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 			return
 		}
 		disk, err := vm.CloseKeepingDisk(out)
+		// VM を止めると、ディスクに書き出していない編集は失われる。
+		unsynced := ""
+		if !client.EditsOnDisk() {
+			unsynced = " The VM did not confirm writing its last command's edits to that disk, so they may be missing."
+		}
 		switch {
 		case disk != "" && err == nil:
-			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.\n", disk)
+			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
 		case disk != "":
 			// ベースイメージを GC から守れたかは分からない。その旨も伝える。
-			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, but its base image may not be protected from garbage collection; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.\n", disk)
+			fmt.Fprintf(stderr, "VM changes could not be saved. The VM disk is kept at %s, but its base image may not be protected from garbage collection; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
 		}
 		if err != nil {
 			jobErr = errors.Join(jobErr, fmt.Errorf("keep VM disk with unsaved changes: %w", err))
 		}
 	}()
-	client := vmproto.NewClient(vm.Conn)
 	err = client.Ready(bootCtx)
 	cancelBoot()
 	if err != nil {
@@ -166,7 +171,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	defer func() {
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		jobErr = errors.Join(jobErr, worktree.publish(publishCtx))
+		jobErr = errors.Join(jobErr, worktree.publishFinal(publishCtx))
 	}()
 	// Save the review artifact first, even if an interrupted tool left edits
 	// to publish or the final worktree transfer times out.

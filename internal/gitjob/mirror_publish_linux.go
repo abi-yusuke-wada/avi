@@ -219,16 +219,24 @@ func publishExisting(ctx context.Context, dest, visibleDir string, checked *chec
 		}
 		return errors.Join(err, os.Remove(saved))
 	}
+	// ここからは VM の版を公開済み。失敗は公開の失敗として返さず、退避先を
+	// 知らせる通知にする。呼び出し側は公開した版を記録できる。
 	if checked.keepBackup {
 		_, err = fmt.Fprintf(log, "Previous version of %q retained at %q (file leases unavailable).\n", path.Join(visibleDir, path.Base(dest)), held("version"))
-		return err
+		if err != nil {
+			return &publishedNotice{fmt.Sprintf("the previous host version of %q is kept at %q because file leases are unavailable; recording this in the session log failed: %v", path.Join(visibleDir, path.Base(dest)), held("version"), err)}
+		}
+		return nil
 	}
 	if checked.info.Mode().IsRegular() && leaseBreakPending(checked.file) {
 		// エディターが取り出したホストの版を書き込み用に開こうとして、リースが
 		// 外れるのを待っている。その保存を取り出せるよう、退避先の名前を残す。
 		return &publishedNotice{fmt.Sprintf("an editor was opening the previous host version of %q for writing; it is kept at %q, where that save goes", path.Join(visibleDir, path.Base(dest)), held("version"))}
 	}
-	return os.Remove(saved)
+	if err := os.Remove(saved); err != nil {
+		return &publishedNotice{fmt.Sprintf("the previous host version of %q remains at %q: %v", path.Join(visibleDir, path.Base(dest)), held("version"), err)}
+	}
+	return nil
 }
 
 // pinnedDirPath は、固定したディレクトリ（/proc/self/fd/N）の今のパスを返す。

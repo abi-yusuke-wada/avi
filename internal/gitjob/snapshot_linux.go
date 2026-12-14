@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -83,6 +84,12 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 	if err != nil {
 		return nil, err
 	}
+	// 検証用では、書き終えた後に列挙し直して比べる。included は names の配列を
+	// 使い回すので、先に写しておく。
+	var listed []string
+	if omitNested {
+		listed = slices.Clone(names)
+	}
 	root, err := os.Open(top)
 	if err != nil {
 		return nil, fmt.Errorf("open repository root: %w", err)
@@ -141,7 +148,7 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		}
 	}
 	if omitNested {
-		if err := recheckVerificationSnapshot(ctx, top, log, included, versions); err != nil {
+		if err := recheckVerificationSnapshot(ctx, top, log, included, versions, listed, previous, excludes); err != nil {
 			return nil, err
 		}
 	}
@@ -150,15 +157,17 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 
 // recheckVerificationSnapshot は、検証用のスナップショットを書き終えた後に、
 // 書き込んだパスを確かめ直す。エラーは errHostChanged を包むので、呼び出し側は
-// 列挙からやり直す。検証の結果がどの時点の作業ツリーに当てはまるかを示せるよう、
-// 次のことを確かめる。
+// 列挙からやり直す。検証の結果がどの時点の作業ツリーに当てはまるかを示し、
+// 送ってはいけないファイルを VM に送らないよう、次のことを確かめる。
 //   - コピーし終えたファイルが、その後のコピーの間に保存し直されていない
 //   - 親ディレクトリが入れ子のチェックアウトになっていない
-//   - 親ディレクトリが Gitlink としてステージされていない（サブモジュールの中は送らない）
+//   - 列挙し直しても、対象のパスが最初の列挙（listed）と同じ。コピーの間に
+//     追加されたファイル、無視対象になった未共有のファイル、Gitlink として
+//     ステージされた親の配下のファイル（サブモジュールの中は送らない）があれば変わる
 //
 // VM 側のスナップショットでは確かめない。VM に残ったプロセスがファイルを書き続ける
 // と、何度作り直しても通らなくなるため。
-func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer, included []string, versions map[string]fs.FileInfo) error {
+func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer, included []string, versions map[string]fs.FileInfo, listed, previous, excludes []string) error {
 	checked := make(map[string]bool)
 	for _, name := range included {
 		current, err := os.Lstat(filepath.Join(top, name))
@@ -167,37 +176,26 @@ func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer,
 		}
 		for dir := path.Dir(name); dir != "." && !checked[dir]; dir = path.Dir(dir) {
 			checked[dir] = true
-			if _, err := os.Lstat(filepath.Join(top, dir, ".git")); err == nil {
+			// 権限や I/O のエラーを、.git がないことと同じには扱わない。
+			_, err := os.Lstat(filepath.Join(top, dir, ".git"))
+			switch {
+			case err == nil:
 				return fmt.Errorf("snapshot %q is now inside a nested checkout: %w", name, errHostChanged)
+			case errors.Is(err, syscall.ENOTDIR):
+				return fmt.Errorf("snapshot %q changed during the copy: %w", name, errHostChanged)
+			case !errors.Is(err, fs.ErrNotExist):
+				return fmt.Errorf("recheck snapshot %q: %w", name, err)
 			}
 		}
 	}
-	gitlinks, err := indexGitlinks(ctx, top, log)
+	current, err := snapshotNames(ctx, top, log, excludes, previous, true)
 	if err != nil {
 		return err
 	}
-	for _, name := range included {
-		if excludedFromSession(name, gitlinks) {
-			return fmt.Errorf("snapshot %q is now inside a submodule: %w", name, errHostChanged)
-		}
+	if !slices.Equal(current, listed) {
+		return fmt.Errorf("worktree paths changed during the copy: %w", errHostChanged)
 	}
 	return nil
-}
-
-// indexGitlinks returns the gitlinks in the current index.
-func indexGitlinks(ctx context.Context, root string, log io.Writer) ([]string, error) {
-	list, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
-	if err != nil {
-		return nil, fmt.Errorf("list submodules: %w", err)
-	}
-	var gitlinks []string
-	for _, entry := range strings.Split(list, "\x00") {
-		metadata, name, ok := strings.Cut(entry, "\t")
-		if ok && strings.HasPrefix(metadata, "160000 ") {
-			gitlinks = append(gitlinks, name)
-		}
-	}
-	return gitlinks, nil
 }
 
 // snapshotEntryPresent reports whether archiveFile would now find a file or

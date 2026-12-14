@@ -107,14 +107,39 @@ func (m *Mirror) writeFileDiff(ctx context.Context, root, archive *os.File, entr
 	if err != nil {
 		return err
 	}
-	err = runGit(ctx, dir, []string{"GIT_CEILING_DIRECTORIES=" + parent}, w, m.log,
+	// 出力先へ書けなくても、git diff --no-index は差分ありと同じ 1 で終わることが
+	// ある。書き込みの失敗はここで記録し、終了コードより先に返す。
+	out := &recordingWriter{w: w}
+	err = runGit(ctx, dir, []string{"GIT_CEILING_DIRECTORIES=" + parent}, out, m.log,
 		"--no-pager", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color",
 		"--no-renames", "--", inputs[0], inputs[1])
+	if out.err != nil {
+		return out.err
+	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil // git diff --no-index returns 1 for differences.
 	}
 	return err
+}
+
+// recordingWriter は、最初の書き込みエラーを記録する。exec.Cmd に *os.File
+// 以外を渡すと、子プロセスはパイプに書くので、出力先のエラーを Go の側で捉えられる。
+type recordingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (r *recordingWriter) Write(data []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	r.err = err
+	return n, err
 }
 
 func reviewVersion(v fileVersion) string {

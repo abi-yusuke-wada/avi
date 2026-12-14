@@ -36,23 +36,6 @@ func fixtureGit(t *testing.T, dir string, args ...string) []byte {
 	return out
 }
 
-// isolateGitConfig は、テスト中に gitjob が使う Git 設定を専用のものにする。
-// gitjob は未追跡ファイルの一覧で利用者のグローバル設定を尊重するので、開発者の
-// core.excludesFile がテストのファイルを無視しないよう、空の除外ファイルを指す。
-func isolateGitConfig(t *testing.T) {
-	t.Helper()
-	dir := t.TempDir()
-	excludes := filepath.Join(dir, "ignore")
-	config := filepath.Join(dir, "config")
-	if err := os.WriteFile(excludes, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(config, []byte("[core]\n\texcludesFile = "+excludes+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GIT_CONFIG_GLOBAL", config)
-}
-
 // gitTopLevel は、dir のリポジトリの最上位ディレクトリを、Git が返す形で返す。
 func gitTopLevel(t *testing.T, dir string) string {
 	t.Helper()
@@ -94,7 +77,6 @@ func TestLiveWorktreePublishesAfterCommandBudgetEnds(t *testing.T) {
 }
 
 func TestLiveWorktreeReviewBeforeApproval(t *testing.T) {
-	isolateGitConfig(t)
 	ctx := context.Background()
 	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
 	fixtureGit(t, host, "init", "--quiet", "--template=")
@@ -236,7 +218,6 @@ func (g worktreeTestGuest) Verify(_ context.Context, archive, cmd string) (vmpro
 // The editor changes the production file while Claude writes a test. The test
 // must appear immediately, and verification must use the editor's version.
 func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
-	isolateGitConfig(t)
 	ctx := context.Background()
 	root, tmp := t.TempDir(), t.TempDir()
 	scratch, out := filepath.Join(root, "scratch"), filepath.Join(root, "output")
@@ -398,6 +379,68 @@ func TestLiveWorktreePublishesThenVerifiesCombinedFiles(t *testing.T) {
 	}
 	if data := fixtureGit(t, root, "ls-files"); len(data) != 0 {
 		t.Fatalf("verification changed the host index: %q", data)
+	}
+}
+
+// 終了時の反映で VM の版を反映しきれなければ、その版を含むスナップショットを成果物に
+// 残す。changes.patch の後に VM のプロセスが変えた版は、ほかに残らない。
+func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	write := func(dir, name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(host, "data.bin", "base\x00")
+	write(host, "plain", "base")
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(scratch, "vm")
+	if _, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	guest := &worktreeTestGuest{archive: filepath.Join(scratch, "unchanged.tar")}
+	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	if err := w.publishFinal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := filepath.Glob(filepath.Join(out, "guest-*.tar")); err != nil || len(kept) != 0 {
+		t.Fatalf("kept a snapshot after a complete publication: %v, %v", kept, err)
+	}
+
+	// 手元でも編集したバイナリを、VM のプロセスがパッチの後に書き換えた。
+	write(host, "data.bin", "host\x00")
+	write(vm, "data.bin", "later VM\x00")
+	write(vm, "plain", "VM")
+	guest.archive = filepath.Join(scratch, "conflict.tar")
+	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	err = w.publishFinal(ctx)
+	kept, globErr := filepath.Glob(filepath.Join(out, "guest-*.tar"))
+	if err == nil || globErr != nil || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) || !strings.Contains(err.Error(), "data.bin") {
+		t.Fatalf("expected the conflict and the kept snapshot: %v, %v, %v", err, kept, globErr)
+	}
+	want, wantErr := fileDigest(ctx, guest.archive)
+	got, gotErr := fileDigest(ctx, kept[0])
+	if wantErr != nil || gotErr != nil || want != got {
+		t.Fatalf("kept snapshot differs from the VM: %v, %v", wantErr, gotErr)
+	}
+	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
+		t.Fatalf("nonconflicting VM edit: %q, %v", data, err)
 	}
 }
 

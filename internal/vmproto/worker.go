@@ -219,9 +219,7 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 			output, response.ExitCode, err = g.run(ctx, g.checkout, request.Command)
 			// ホストが編集を回収できずに終わると、VM のディスクだけが残る。
 			// コマンドの編集をそのディスクに書き出してから応答する。
-			if syncErr := syncFilesystem(g.checkout); syncErr != nil {
-				fmt.Fprintf(g.log, "write guest checkout to disk: %v\n", syncErr)
-			}
+			response.Unsynced = !g.syncCheckout(ctx)
 		}
 		response.Size = int64(len(output))
 		body = bytes.NewReader(output)
@@ -478,9 +476,45 @@ func (w *patchWriter) Write(data []byte) (int, error) {
 	return count, err
 }
 
+// syncGrace は、コマンドの期限が過ぎた後や取り消された後に、ディスクへの
+// 書き出しを待つ時間。ホストはその後も commandCancelGrace の間、応答を待つ。
+const syncGrace = time.Second
+
+// syncCheckout は、チェックアウトの書き込みをディスクに反映し、その完了を
+// 確かめられたかを返す。書き出しは取り消せないので、別の goroutine で行い、
+// コマンドの期限か取り消しまで待つ。待ちきれなければ確かめられなかったと返し、
+// 応答を遅らせてホストとの接続を失わないようにする。書き出しはその後も続く。
+func (g *guest) syncCheckout(ctx context.Context) bool {
+	done := make(chan error, 1)
+	go func() { done <- syncFilesystem(g.checkout) }()
+	wait := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(context.WithoutCancel(ctx), syncGrace)
+		defer cancel()
+	}
+	var err error
+	select {
+	case err = <-done:
+	case <-wait.Done():
+		select {
+		case err = <-done:
+		default:
+			fmt.Fprintln(g.log, "write guest checkout to disk: not confirmed before the command's response")
+			return false
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(g.log, "write guest checkout to disk: %v\n", err)
+		return false
+	}
+	return true
+}
+
 // syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。
+// テストは遅いディスクを再現するために差し替える。
 // Go の syscall パッケージには syncfs の番号がないので、アーキテクチャごとに指定する。
-func syncFilesystem(dir string) error {
+var syncFilesystem = func(dir string) error {
 	var number uintptr
 	switch runtime.GOARCH {
 	case "amd64":

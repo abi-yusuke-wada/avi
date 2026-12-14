@@ -501,7 +501,70 @@ func TestPublishRetainsBothConcurrentSaves(t *testing.T) {
 	}
 }
 
+// VM の版を公開した後の後始末に失敗しても、公開の失敗にはしない。退避先を
+// 知らせる通知として返し、呼び出し側が公開した版を記録できるようにする。
+func TestPublishReportsCleanupFailureAsNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// 公開を確かめた後、退避先の後始末の前に呼ぶ。
+		prepare func(t *testing.T, checked *checkedHostFile, saved string) io.Writer
+		want    string
+	}{
+		{"log without leases", func(t *testing.T, checked *checkedHostFile, saved string) io.Writer {
+			checked.keepBackup = true
+			return &failingAfterWrites{}
+		}, "recording this in the session log failed"},
+		{"recovery link removal", func(t *testing.T, checked *checkedHostFile, saved string) io.Writer {
+			if checked.keepBackup {
+				t.Skip("file leases unavailable")
+			}
+			// 退避先を空でないディレクトリにして、削除を失敗させる。
+			if err := os.Remove(saved); err != nil {
+				t.Fatal(err)
+			}
+			writeMirrorFile(t, saved, "keep", "x")
+			return io.Discard
+		}, "remains at"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "work")
+			writeMirrorFile(t, dir, "work", "before")
+			checked := checkedPublishFile(t, dest)
+			writeMirrorFile(t, dir, "staged", "VM")
+			log := &switchingWriter{}
+			confirm := func() error {
+				held, err := filepath.Glob(filepath.Join(dir, ".avi-held-*", "version"))
+				if err != nil || len(held) != 1 {
+					t.Fatalf("recovery slot: %v, %v", held, err)
+				}
+				log.w = tc.prepare(t, checked, held[0])
+				return nil
+			}
+			err := publishExisting(context.Background(), dest, dir, checked, filepath.Join(dir, "staged"), sha256.Sum256([]byte("VM")), confirm, log)
+			var notice *publishedNotice
+			if !errors.As(err, &notice) || !strings.Contains(notice.Error(), tc.want) || !strings.Contains(notice.Error(), ".avi-held-") {
+				t.Fatalf("expected a notice with the recovery path: %v", err)
+			}
+			checkMirrorFile(t, dir, "work", "VM")
+		})
+	}
+}
+
+// switchingWriter は、テストの途中で書き込み先を差し替える。
+type switchingWriter struct{ w io.Writer }
+
+func (s *switchingWriter) Write(data []byte) (int, error) {
+	if s.w == nil {
+		return len(data), nil
+	}
+	return s.w.Write(data)
+}
+
 func TestPublishKeepsConcurrentRemoval(t *testing.T) {
+	// 交換できない環境では、公開先を先に取り出すので、この競合を再現できない。
+	// 削除の失敗でスキップすると、交換できるのに公開先が消える回帰を見逃す。
+	requireExchange(t)
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "work")
 	writeMirrorFile(t, dir, "work", "before")
@@ -509,9 +572,6 @@ func TestPublishKeepsConcurrentRemoval(t *testing.T) {
 	writeMirrorFile(t, dir, "staged", "VM")
 	ctx := &onFirstRead{Context: context.Background(), run: func() {
 		if err := os.Remove(dest); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				t.Skip("file exchange unavailable")
-			}
 			t.Fatal(err)
 		}
 	}}
@@ -659,6 +719,34 @@ func TestConflictDiffUsesReviewedVersions(t *testing.T) {
 	if err := f.mirror.WriteConflictDiff(f.ctx, after, io.Discard); err == nil {
 		t.Fatal("produced review for unobserved host content")
 	}
+}
+
+// git diff --no-index は、出力を書き終えてから差分ありの 1 で終わる。その後に
+// 出力先への書き込みが失敗しても、不完全な差分を成功として返してはいけない。
+func TestConflictDiffReportsWriteFailure(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "edit.nix", "baseline\n")
+	f.start()
+	writeMirrorFile(t, f.repo, "edit.nix", "editor save\n")
+	writeMirrorFile(t, f.vm, "edit.nix", "VM revision\n")
+	after := f.apply("edit.nix")
+	// 見出しは書けるが、差分の本文で容量が尽きる。
+	w := &failingAfterWrites{allowed: 1}
+	if err := f.mirror.WriteConflictDiff(f.ctx, after, w); !errors.Is(err, errDiskFull) {
+		t.Fatalf("write failure while saving the diff: %v", err)
+	}
+}
+
+var errDiskFull = errors.New("test disk full")
+
+type failingAfterWrites struct{ allowed int }
+
+func (w *failingAfterWrites) Write(data []byte) (int, error) {
+	if w.allowed == 0 {
+		return 0, errDiskFull
+	}
+	w.allowed--
+	return len(data), nil
 }
 
 func TestConflictDiffOmitsBinaryAndUnavailableContents(t *testing.T) {
@@ -1074,6 +1162,61 @@ func TestSnapshotWorktreeRecopiesFileSavedAfterCopy(t *testing.T) {
 	}
 	if got := readVerificationArchive(t, f, archive)["a"]; got.version.digest != sha256.Sum256([]byte("a=1")) {
 		t.Fatalf("verification snapshot kept an earlier save of a")
+	}
+}
+
+// 検証用のスナップショットを作っている間に、作業ツリーのファイルが増えたら、
+// 作り直してそのファイルも入れる。増えたファイルを含まない2つのスナップショットを
+// 比べると、変わった作業ツリーに古い検証結果を当てはめてしまう。
+func TestSnapshotWorktreeRechecksAddedFile(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "a")
+	writeMirrorFile(t, f.repo, "z", "z")
+	f.start()
+	archive := filepath.Join(f.scratch, "verify.tar")
+	added := false
+	ctx := publicationContext{f.ctx, func() {
+		// a を書き終え、z をコピーしているところでファイルを加える。
+		if info, err := os.Stat(archive); !added && err == nil && info.Size() >= 1024 {
+			added = true
+			writeMirrorFile(t, f.repo, "new_test.go", "package a\n")
+		}
+	}}
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !added {
+		t.Fatalf("added = %v, error = %v", added, err)
+	}
+	if _, ok := readVerificationArchive(t, f, archive)["new_test.go"]; !ok {
+		t.Fatal("verification snapshot missed a file added during the copy")
+	}
+}
+
+// 列挙した後に無視対象になった未共有のファイルは、VM に送らない。共有済みの
+// ファイルは、無視対象になっても従来どおり送る。
+func TestSnapshotWorktreeRechecksNewIgnoreRule(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "shared-cache", "shared")
+	f.start()
+	writeMirrorFile(t, f.repo, "local-cache", "private")
+	writeMirrorFile(t, f.repo, "z", "z")
+	archive := filepath.Join(f.scratch, "verify.tar")
+	ignored := false
+	ctx := publicationContext{f.ctx, func() {
+		if info, err := os.Stat(archive); !ignored && err == nil && info.Size() >= 1024 {
+			ignored = true
+			writeMirrorFile(t, f.repo, ".git/info/exclude", "*-cache\n")
+		}
+	}}
+	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !ignored {
+		t.Fatalf("ignored = %v, error = %v", ignored, err)
+	}
+	entries := readVerificationArchive(t, f, archive)
+	if _, ok := entries["local-cache"]; ok {
+		t.Fatal("verification snapshot sent a file ignored during the copy")
+	}
+	for _, name := range []string{"shared-cache", "z"} {
+		if _, ok := entries[name]; !ok {
+			t.Fatalf("verification snapshot lost %q: %v", name, entries)
+		}
 	}
 }
 

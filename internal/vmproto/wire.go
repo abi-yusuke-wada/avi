@@ -28,6 +28,9 @@ type frame struct {
 	ExitCode      int    `json:"exit_code,omitempty"`
 	Error         string `json:"error,omitempty"`
 	Accepted      bool   `json:"accepted,omitempty"`
+	// Unsynced は、run の応答で、コマンドの編集をゲストのディスクに書き出せたと
+	// 確かめられなかったことを表す。
+	Unsynced bool `json:"unsynced,omitempty"`
 }
 
 func readFrame(r io.Reader) (frame, error) {

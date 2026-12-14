@@ -792,6 +792,11 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 	// Publication used the pinned descriptor. If an editor moved its directory,
 	// the change landed there; leave the original worktree path pending.
 	if err := checkMirrorParent(root, name, parent); err != nil {
+		if published != nil {
+			// 退避先は、移動した後の親ディレクトリの場所で示してある。保留したうえで
+			// 利用者に伝えられるよう、原因を包む。
+			return retained(err, "%v; the directory moved after the VM version was reflected there, so %q stays pending", published, name)
+		}
 		return err
 	}
 	if want.version.kind == 0 {

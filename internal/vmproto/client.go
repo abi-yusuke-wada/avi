@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -24,6 +26,9 @@ type Client struct {
 	gate   chan struct{}
 	ready  bool
 	broken error
+	// unsynced は、最後のコマンドの編集をゲストがディスクに書き出したと
+	// 確かめられていないことを表す。
+	unsynced atomic.Bool
 }
 
 type Result struct {
@@ -87,6 +92,13 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
 }
 
+// EditsOnDisk は、最後のコマンドの編集をゲストがディスクに書き出したと確かめられたか
+// を返す。コマンドを実行する前は true。VM を止めるとゲストのページキャッシュは
+// 失われるので、残した VM のディスクにその編集がないかもしれないことを伝えるのに使う。
+func (c *Client) EditsOnDisk() bool {
+	return !c.unsynced.Load()
+}
+
 // Verify runs a command against a disposable checkout of the supplied worktree.
 func (c *Client) Verify(ctx context.Context, hostArchive, command string) (Result, error) {
 	file, size, err := openArchive(hostArchive)
@@ -112,6 +124,8 @@ func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Re
 
 // Snapshot closes the destination on every path. A successful close is part
 // of the receipt that commits the exported paths to the guest's manifest.
+// If the destination stalls until ctx ends, Snapshot returns without waiting
+// for it, and the stalled write and close finish in the background.
 func (c *Client) Snapshot(ctx context.Context, w io.WriteCloser) error {
 	_, err := c.exchange(ctx, frame{Operation: "snapshot"}, nil, w, maxArchive, w.Close)
 	return err
@@ -181,10 +195,16 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			return c.finishRun(ctx, receive)
 		}
 		if request.Operation == "run" {
+			// 応答で確かめるまで、コマンドの編集がゲストのディスクにあるとは言えない。
+			c.unsynced.Store(true)
 			if err := c.sendRequest(ctx, send); err != nil {
 				return err
 			}
-			return c.finishRun(ctx, receive)
+			if err := c.finishRun(ctx, receive); err != nil {
+				return err
+			}
+			c.unsynced.Store(response.Unsynced)
+			return nil
 		}
 		if closeSnapshot == nil {
 			return c.withDeadline(ctx, func() error {
@@ -200,6 +220,10 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 		// スナップショットの本文はチャンクで届く。中断されたらワーカーに cancel を
 		// 送る。ワーカーは送信中のチャンクの後に中断の印を送るので、本文の大きさに
 		// よらず、猶予の間に接続をそろえたまま受信を終えられる。
+		// 出力先への保存は別の goroutine で行う。出力先が止まっても、取り消しや
+		// 期限で保存を打ち切り、残りの本文を読み捨てて接続をそろえる。
+		save := startSnapshotSave(ctx, w, closeSnapshot)
+		closeSnapshot = nil
 		var localErr error
 		err := c.finishRun(ctx, func() error {
 			f, err := readFrame(c.conn)
@@ -217,7 +241,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			}
 			if f.Size != 0 {
 				var wireErr error
-				localErr, wireErr = readChunks(c.conn, w, f.Size)
+				localErr, wireErr = readChunks(c.conn, save, f.Size)
 				if wireErr != nil {
 					return fmt.Errorf("read guest snapshot: %w", wireErr)
 				}
@@ -225,11 +249,13 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			response = f
 			return nil
 		})
+		saveErr := save.finish()
 		if err != nil || response.Error != "" {
+			// 保存の失敗は、接続の失敗とは分けて返す。
+			sink.err = saveErr
 			return err
 		}
-		sink.err = errors.Join(localErr, closeSnapshot(), ctx.Err())
-		closeSnapshot = nil
+		sink.err = errors.Join(localErr, saveErr, ctx.Err())
 		// The complete response is drained. Give this short receipt its own
 		// deadline so even a canceled caller can decline it and retry later.
 		if err := c.conn.SetWriteDeadline(time.Now().Add(commandCancelGrace)); err != nil {
@@ -329,4 +355,71 @@ func (c *Client) boundedIO(ctx context.Context, deadline time.Time, interrupt, o
 		err = errors.Join(err, <-done)
 	}
 	return err
+}
+
+// errSaveStopped は、要求が取り消されるか期限を過ぎて、スナップショットの保存を
+// 打ち切ったことを表す。
+var errSaveStopped = errors.New("snapshot was not saved before the request ended")
+
+// snapshotSave は、受け取ったスナップショットを別の goroutine で出力先に書き、
+// 閉じる。出力先への書き込みや close が止まっても、接続からの読み取りは
+// 要求の取り消しか期限までしか待たない。
+type snapshotSave struct {
+	pr      *io.PipeReader
+	pw      *io.PipeWriter
+	done    chan error
+	stopped chan struct{}
+	once    sync.Once
+	stop    func() bool
+}
+
+func startSnapshotSave(ctx context.Context, w io.Writer, closeDest func() error) *snapshotSave {
+	pr, pw := io.Pipe()
+	s := &snapshotSave{pr: pr, pw: pw, done: make(chan error, 1), stopped: make(chan struct{})}
+	go func() {
+		_, err := io.Copy(w, pr)
+		// 書き込みに失敗したら、受信側の Write もすぐに失敗させる。
+		pr.CloseWithError(err)
+		s.done <- errors.Join(err, closeDest())
+	}()
+	s.stop = context.AfterFunc(ctx, s.abandon)
+	return s
+}
+
+// Write は、保存する goroutine が受け取るまで待つ。保存を打ち切った後や、
+// 出力先への書き込みが失敗した後は、すぐにエラーを返す。
+func (s *snapshotSave) Write(data []byte) (int, error) {
+	return s.pw.Write(data)
+}
+
+func (s *snapshotSave) abandon() {
+	s.once.Do(func() {
+		close(s.stopped)
+		s.pr.CloseWithError(errSaveStopped)
+	})
+}
+
+// saveCloseGrace は、保存を打ち切った後に、出力先を閉じ終えるのを待つ時間。
+// 出力先が止まっていなければ、打ち切るとすぐに閉じ終わる。
+const saveCloseGrace = time.Second
+
+// finish は、本文の終わりを伝え、書き込みと close の完了を待つ。要求が取り消されるか
+// 期限を過ぎたら、出力先を閉じ終えるのを saveCloseGrace だけ待ち、終わらなければ
+// errSaveStopped を返す。
+func (s *snapshotSave) finish() error {
+	defer s.stop()
+	s.pw.Close()
+	select {
+	case err := <-s.done:
+		return err
+	case <-s.stopped:
+	}
+	timer := time.NewTimer(saveCloseGrace)
+	defer timer.Stop()
+	select {
+	case err := <-s.done:
+		return err
+	case <-timer.C:
+		return errSaveStopped
+	}
 }

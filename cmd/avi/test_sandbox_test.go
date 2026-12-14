@@ -24,8 +24,22 @@ func TestJobTestSandboxConfiguration(t *testing.T) {
 	t.Setenv("GIT_DIR", "/dummy-parent-git")
 
 	root := t.TempDir()
-	checkout, gitDir := filepath.Join(root, "checkout"), filepath.Join(root, "git")
-	cmd, err := sandboxedTest(checkout, gitDir, []string{"git", "rev-parse", "HEAD"})
+	// TMPDIR がシンボリックリンクを含む場合。Git は .git にリンク先のパスを書く。
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "real", "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(root, "checkout")
+	gitDir, err := filepath.EvalSymlinks(filepath.Join(root, "real", "git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := sandboxedTest(checkout, filepath.Join(root, "link", "git"), []string{"git", "rev-parse", "HEAD"})
 	if err != nil {
 		t.Fatal(err)
 	}
