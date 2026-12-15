@@ -178,9 +178,21 @@ func keepBackingImage(disk string) error {
 	return nil
 }
 
+// gcRootTimeout は、GC ルートの登録を待つ上限。Nix デーモンが応答しなくても、
+// 終了処理がディスクの保存先の案内まで進めるようにする。テストで短くする。
+var gcRootTimeout = 30 * time.Second
+
 // addGCRoot は、link を storePath への GC ルートにする。テストで差し替える。
 var addGCRoot = func(link, storePath string) error {
-	out, err := exec.Command("nix-store", "--add-root", link, "--indirect", "--realise", storePath).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), gcRootTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nix-store", "--add-root", link, "--indirect", "--realise", storePath)
+	// nix-store の子が出力を開いたままでも、止めた後は待ち続けない。
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("nix-store --add-root did not finish within %v: %w", gcRootTimeout, errors.Join(ctx.Err(), err))
+	}
 	if err != nil {
 		return fmt.Errorf("nix-store --add-root: %w: %s", err, bytes.TrimSpace(out))
 	}

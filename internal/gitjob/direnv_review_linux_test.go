@@ -81,7 +81,7 @@ func TestMirrorRechecksDirenvConfigurationBeforePublishing(t *testing.T) {
 		changed = true
 		writeMirrorFile(t, f.repo, ".envrc", "source_env ./settings\n")
 	}}
-	pending, err := f.mirror.Apply(ctx, archive)
+	pending, _, err := f.mirror.Apply(ctx, archive)
 	if !changed || err != nil || !slices.Equal(pending, []string{"settings"}) {
 		t.Fatalf("changed = %v, pending = %v, error = %v", changed, pending, err)
 	}
@@ -110,7 +110,7 @@ func TestMirrorDetectsNewEnvrcBeforePublishing(t *testing.T) {
 		added = true
 		writeMirrorFile(t, f.repo, "sub/.envrc", "source_env settings\n")
 	}}
-	pending, err := f.mirror.Apply(ctx, archive)
+	pending, _, err := f.mirror.Apply(ctx, archive)
 	if !added || err != nil || !slices.Equal(pending, []string{"sub/settings"}) {
 		t.Fatalf("added = %v, pending = %v, error = %v", added, pending, err)
 	}
@@ -240,7 +240,7 @@ func TestMirrorNoticesRetargetedParentEnvrcLink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	pending, err := f.mirror.Apply(ctx, archive)
+	pending, _, err := f.mirror.Apply(ctx, archive)
 	if !retargeted || err != nil || !slices.Equal(pending, []string{"sub/settings"}) {
 		t.Fatalf("retargeted = %v, pending = %v, error = %v", retargeted, pending, err)
 	}
@@ -404,6 +404,41 @@ func TestEnvrcScanRejectsDirectoryReplacedBeforeReread(t *testing.T) {
 	}}
 	if err := f.mirror.refreshEnvrcScan(ctx, scan); !errors.Is(err, errDirenvChanged) || !replaced {
 		t.Fatalf("reread of a replaced directory: replaced %v, %v", replaced, err)
+	}
+}
+
+// 変わったディレクトリを読み直す直前に、状態を確かめ終えた既知の子が別の
+// ディレクトリに置き換わったら、親が同じでも、ポリシーを作り直させる。
+func TestEnvrcScanRejectsKnownChildReplacedBeforeParentReread(t *testing.T) {
+	original := racySlack
+	racySlack = 20 * time.Millisecond
+	t.Cleanup(func() { racySlack = original })
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "d/sub/file", "x")
+	f.start()
+	time.Sleep(100 * time.Millisecond)
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	writeMirrorFile(t, f.repo, "d/added", "x")
+	// 状態の確認で記録の数だけ ctx.Err() を呼んだ後、d を読み直す直前に d/sub を
+	// 置き換える。
+	calls, replaced := 0, false
+	ctx := publicationContext{f.ctx, func() {
+		calls++
+		if calls == len(scan.dirs)+1 {
+			replaced = true
+			sub := filepath.Join(f.repo, "d", "sub")
+			if err := os.Rename(sub, filepath.Join(f.repo, "elsewhere")); err != nil {
+				t.Fatal(err)
+			}
+			writeMirrorFile(t, f.repo, "d/sub/.envrc", "use flake\n")
+		}
+	}}
+	if err := f.mirror.refreshEnvrcScan(ctx, scan); !errors.Is(err, errDirenvChanged) || !replaced {
+		t.Fatalf("reread with a replaced known child: replaced %v, %v", replaced, err)
 	}
 }
 

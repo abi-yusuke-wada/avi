@@ -144,10 +144,23 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 			jobErr = errors.Join(jobErr, vm.Close())
 			return
 		}
+		// VM を止めると、ディスクに書き出していない編集は失われる。止める前に、
+		// コマンドが残したプロセスをゲストに止めさせ、作業ツリーの最終版を
+		// ディスクに書き出させる。接続が切れていれば頼めないので、確かめられた
+		// 範囲を伝える。
+		quiesceCtx, cancelQuiesce := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		onDisk, quiesceErr := client.Quiesce(quiesceCtx)
+		cancelQuiesce()
+		if quiesceErr != nil {
+			fmt.Fprintf(runLog, "quiesce VM before keeping its disk: %v\n", quiesceErr)
+		}
 		disk, err := vm.CloseKeepingDisk(out)
-		// VM を止めると、ディスクに書き出していない編集は失われる。
 		unsynced := ""
-		if !client.EditsOnDisk() {
+		switch {
+		case onDisk:
+		case client.EditsOnDisk():
+			unsynced = " The VM confirmed writing its last command's edits to that disk, but not later writes by processes the commands left running, so those may be missing."
+		default:
 			unsynced = " The VM did not confirm writing its last command's edits to that disk, so they may be missing."
 		}
 		switch {
@@ -173,10 +186,13 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	defer func() {
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		captured, err := worktree.publishFinal(publishCtx)
+		captured, notice, err := worktree.publishFinal(publishCtx)
 		if !captured {
 			// changes.patch の後に VM のプロセスが変えた版は、ディスクにしか残らない。
 			keepDisk = true
+		}
+		if notice != "" {
+			fmt.Fprintf(stderr, "Note: %s.\n", notice)
 		}
 		jobErr = errors.Join(jobErr, err)
 	}()

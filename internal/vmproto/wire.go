@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	protocolVersion = 4
+	protocolVersion = 5
 	maxHeader       = 256 << 10
 	maxCommand      = 32 << 10
 	maxOutput       = 256 << 10
@@ -28,8 +28,8 @@ type frame struct {
 	ExitCode      int    `json:"exit_code,omitempty"`
 	Error         string `json:"error,omitempty"`
 	Accepted      bool   `json:"accepted,omitempty"`
-	// Unsynced は、run の応答で、コマンドの編集をゲストのディスクに書き出せたと
-	// 確かめられなかったことを表す。
+	// Unsynced は、run と quiesce の応答で、作業ツリーの編集をゲストのディスクに
+	// 書き出せたと確かめられなかったことを表す。
 	Unsynced bool `json:"unsynced,omitempty"`
 }
 

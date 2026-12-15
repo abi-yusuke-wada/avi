@@ -414,7 +414,7 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
-	if captured, err := w.publishFinal(ctx); err != nil || !captured {
+	if captured, _, err := w.publishFinal(ctx); err != nil || !captured {
 		t.Fatalf("complete publication: captured %v, %v", captured, err)
 	}
 	if kept, err := filepath.Glob(filepath.Join(out, "guest-*.tar")); err != nil || len(kept) != 0 {
@@ -429,7 +429,7 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	captured, err := w.publishFinal(ctx)
+	captured, _, err := w.publishFinal(ctx)
 	kept, globErr := filepath.Glob(filepath.Join(out, "guest-*.tar"))
 	if !captured || err == nil || globErr != nil || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) || !strings.Contains(err.Error(), "data.bin") {
 		t.Fatalf("expected the conflict and the kept snapshot: %v, %v, %v", err, kept, globErr)
@@ -445,7 +445,7 @@ func TestLiveWorktreeFinalPublicationKeepsUnreflectedVersions(t *testing.T) {
 
 	// 最後のスナップショットを取れなければ、呼び出し側に VM のディスクを残させる。
 	guest.archive = filepath.Join(scratch, "missing.tar")
-	if captured, err := w.publishFinal(ctx); captured || err == nil {
+	if captured, _, err := w.publishFinal(ctx); captured || err == nil {
 		t.Fatalf("failed final snapshot: captured %v, %v", captured, err)
 	}
 }
@@ -492,8 +492,115 @@ func TestLiveWorktreeReportsVMNestedRepository(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
 		t.Fatalf("VM edit beside the nested repository: %q, %v", data, err)
 	}
-	if captured, err := w.publishFinal(ctx); captured || err == nil || !strings.Contains(err.Error(), `"clone"`) {
+	if captured, _, err := w.publishFinal(ctx); captured || err == nil || !strings.Contains(err.Error(), `"clone"`) {
 		t.Fatalf("final publication with a nested repository: captured %v, %v", captured, err)
+	}
+}
+
+// ホストが同期から外したパス（作業ツリーの中のセッションの保存先など）に VM が
+// 作ったファイルは反映せず、コマンドの結果に知らせる。反映の失敗にはしない。
+// 終了時には、その版を含むスナップショットを残す。
+func TestLiveWorktreeReportsVMFilesUnderExcludedPaths(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	reserved := filepath.Join(host, "session")
+	if err := os.Mkdir(reserved, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(host, "plain"), []byte("base"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard, reserved); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard, reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(scratch, "vm")
+	if _, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"plain": "VM", "session/made-by-vm": "VM only"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(vm, name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vm, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guest := &worktreeTestGuest{archive: filepath.Join(scratch, "excluded.tar")}
+	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	result, err := w.Run(ctx, "edit")
+	if err != nil || !strings.Contains(result.Output, `Note: Avi did not reflect the VM version of "session/made-by-vm"`) {
+		t.Fatalf("result = %#v, error = %v", result, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
+		t.Fatalf("VM edit beside the excluded path: %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(reserved, "made-by-vm")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("VM file reached the session directory: %v", err)
+	}
+	captured, _, err := w.publishFinal(ctx)
+	kept, globErr := filepath.Glob(filepath.Join(out, "guest-*.tar"))
+	if !captured || err == nil || !strings.Contains(err.Error(), `"session/made-by-vm"`) || globErr != nil || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) {
+		t.Fatalf("final publication: captured %v, kept %v (%v), %v", captured, kept, globErr, err)
+	}
+}
+
+// 共有したファイルの親がホストで入れ子のリポジトリになると、その中は検証用の
+// チェックアウトに送らない。検証の結果に、そのファイルを含まないことを示す。
+func TestLiveWorktreeReportsPathsOmittedFromVerification(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	for _, name := range []string{"plain", "module/note"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(host, name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(host, name), []byte("base"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	fixtureGit(t, filepath.Join(host, "module"), "init", "--quiet", "--template=")
+	var tested []string
+	guest := &worktreeTestGuest{archive: base, verify: func(archive, _ string) (vmproto.Result, error) {
+		f, err := os.Open(archive)
+		if err != nil {
+			return vmproto.Result{}, err
+		}
+		defer f.Close()
+		r := tar.NewReader(f)
+		for {
+			h, err := r.Next()
+			if errors.Is(err, io.EOF) {
+				return vmproto.Result{Output: "tests passed"}, nil
+			}
+			if err != nil {
+				return vmproto.Result{}, err
+			}
+			tested = append(tested, h.Name)
+		}
+	}}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	result, err := w.Verify(ctx, "make test")
+	if err != nil || !strings.Contains(result.Output, `The verification checkout omits "module/note"`) || !slices.Equal(tested, []string{"plain"}) {
+		t.Fatalf("tested %q, result = %#v, error = %v", tested, result, err)
 	}
 }
 

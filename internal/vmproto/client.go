@@ -92,6 +92,18 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
 }
 
+// Quiesce は、ゲストに、コマンドが残したプロセスを止めさせてから、作業ツリーを
+// ディスクに書き出させる。VM を止めてディスクだけを残す直前に呼び、この後は
+// ゲストでコマンドを動かさないこと。止めたうえでの書き出しを確かめられたかを
+// 返す。
+func (c *Client) Quiesce(ctx context.Context) (bool, error) {
+	response, err := c.exchange(ctx, frame{Operation: "quiesce"}, nil, io.Discard, 0, nil)
+	if err != nil {
+		return false, err
+	}
+	return !response.Unsynced, nil
+}
+
 // EditsOnDisk は、最後のコマンドの編集をゲストがディスクに書き出したと確かめられたか
 // を返す。コマンドを実行する前は true。VM を止めるとゲストのページキャッシュは
 // 失われるので、残した VM のディスクにその編集がないかもしれないことを伝えるのに使う。

@@ -74,7 +74,7 @@ func (f *mirrorFixture) snapshot() string {
 func (f *mirrorFixture) apply(want ...string) string {
 	f.t.Helper()
 	archive := f.snapshot()
-	conflicts, err := f.mirror.Apply(f.ctx, archive)
+	conflicts, _, err := f.mirror.Apply(f.ctx, archive)
 	if err != nil || !slices.Equal(conflicts, want) {
 		f.t.Fatalf("Apply: conflicts %q, wanted %q, err %v", conflicts, want, err)
 	}
@@ -356,7 +356,7 @@ func TestMirrorReflectsAroundVMNestedRepositories(t *testing.T) {
 	f.start()
 	writeMirrorFile(t, f.vm, "notes.txt", "VM")
 	archive := f.makeVMNestedRepositories()
-	if pending, err := f.mirror.Apply(f.ctx, archive); err != nil || len(pending) != 0 {
+	if pending, _, err := f.mirror.Apply(f.ctx, archive); err != nil || len(pending) != 0 {
 		t.Fatalf("pending = %q, error = %v", pending, err)
 	}
 	checkMirrorFile(t, f.repo, "notes.txt", "VM")
@@ -367,7 +367,8 @@ func TestMirrorReflectsAroundVMNestedRepositories(t *testing.T) {
 }
 
 // 保留したパスの下にある競合は、保留したまま示す。VM の版はないので、VM の版を
-// 選ぶ解決は受け付けない。
+// 選ぶ解決は受け付けない。手元の版を選べば、VM の版を受け入れたとは記録せずに
+// 競合を外し、後続のコマンドを進められる。
 func TestMirrorKeepsConflictUnderVMNestedRepository(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "module/previous", "base")
@@ -376,7 +377,7 @@ func TestMirrorKeepsConflictUnderVMNestedRepository(t *testing.T) {
 	writeMirrorFile(t, f.vm, "module/previous", "VM edit")
 	f.apply("module/previous")
 	archive := f.makeVMNestedRepositories()
-	if pending, err := f.mirror.Apply(f.ctx, archive); err != nil || !slices.Equal(pending, []string{"module/previous"}) {
+	if pending, _, err := f.mirror.Apply(f.ctx, archive); err != nil || !slices.Equal(pending, []string{"module/previous"}) {
 		t.Fatalf("pending = %q, error = %v", pending, err)
 	}
 	var review strings.Builder
@@ -387,6 +388,17 @@ func TestMirrorKeepsConflictUnderVMNestedRepository(t *testing.T) {
 		t.Fatalf("resolving to a held VM version: %v", err)
 	}
 	checkMirrorFile(t, f.repo, "module/previous", "host")
+	base := f.mirror.base["module/previous"]
+	if pending, _, err := f.mirror.Resolve(f.ctx, archive, "module/previous", true); err != nil || len(pending) != 0 || f.mirror.HasConflicts() {
+		t.Fatalf("keeping the host version under a held path: pending = %q, error = %v", pending, err)
+	}
+	if f.mirror.base["module/previous"] != base {
+		t.Fatal("recorded the held VM version as accepted")
+	}
+	checkMirrorFile(t, f.repo, "module/previous", "host")
+	if pending, _, err := f.mirror.Apply(f.ctx, archive); err != nil || len(pending) != 0 {
+		t.Fatalf("next reflection after keeping the host version: pending = %q, error = %v", pending, err)
+	}
 }
 
 // 保留の印は、保留したパスの下の項目と一緒には受け付けない。ホストのスナップ
@@ -437,7 +449,7 @@ func TestMirrorKeepsPublishedHostVersionInVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	verified := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+	if _, err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
 		t.Fatal(err)
 	}
 	r, err := os.Open(verified)
@@ -690,7 +702,7 @@ func TestMirrorHoldsNewFileRemovedAfterPublication(t *testing.T) {
 		}
 		return err
 	}
-	pending, err := f.mirror.Apply(f.ctx, archive)
+	pending, _, err := f.mirror.Apply(f.ctx, archive)
 	if !removed || err != nil || !slices.Equal(pending, []string{"new"}) {
 		t.Fatalf("removed = %v, pending = %v, error = %v", removed, pending, err)
 	}
@@ -779,7 +791,7 @@ func TestMirrorRetainsWritesThroughOpenDescriptor(t *testing.T) {
 	}
 	defer fd.Close()
 	writeMirrorFile(t, f.vm, "open", "VM")
-	pending, err := f.mirror.Apply(f.ctx, f.snapshot())
+	pending, _, err := f.mirror.Apply(f.ctx, f.snapshot())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,7 +828,7 @@ func TestMirrorRejectsTruncatedSnapshotBeforeDeletingHostFiles(t *testing.T) {
 	if err := os.Truncate(archive, info.Size()-1024); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.mirror.Apply(f.ctx, archive); err == nil {
+	if _, _, err := f.mirror.Apply(f.ctx, archive); err == nil {
 		t.Fatal("accepted truncated snapshot")
 	}
 	checkMirrorFile(t, f.repo, "existing", "keep")
@@ -1157,7 +1169,7 @@ func TestMirrorRechecksIgnoreBeforePublishing(t *testing.T) {
 		ignored = true
 		writeMirrorFile(t, f.repo, ".git/info/exclude", "cache.txt\n")
 	}}
-	pending, err := f.mirror.Apply(ctx, archive)
+	pending, _, err := f.mirror.Apply(ctx, archive)
 	if !ignored || err != nil || !slices.Equal(pending, []string{"cache.txt"}) {
 		t.Fatalf("ignored = %v, pending = %v, error = %v", ignored, pending, err)
 	}
@@ -1170,7 +1182,7 @@ func TestMirrorRechecksIgnoreBeforePublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	verified := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+	if _, err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
 		t.Fatal(err)
 	}
 	r, err := os.Open(verified)
@@ -1241,6 +1253,70 @@ func TestRestoreNewerSaveKeepsNewestSave(t *testing.T) {
 	}
 }
 
+// 空になった親ディレクトリは、削除に使った親とその祖先だけを片付ける。利用者が
+// 親を移して同じ名前に作った別の空のディレクトリは残す。
+func TestPruneEmptyParentsOnlyRemovesPinnedParents(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a/b", "x/y"} {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	pinned, err := os.Open(filepath.Join(dir, "a", "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	pruneEmptyParents(root, "a/b/file", pinned)
+	if _, err := os.Lstat(filepath.Join(dir, "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("emptied parents remain: %v", err)
+	}
+
+	moved, err := os.Open(filepath.Join(dir, "x", "y"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer moved.Close()
+	if err := os.Rename(filepath.Join(dir, "x", "y"), filepath.Join(dir, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "x", "y"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pruneEmptyParents(root, "x/y/file", moved)
+	if info, err := os.Lstat(filepath.Join(dir, "x", "y")); err != nil || !info.IsDir() {
+		t.Fatalf("removed the user's replacement directory: %v", err)
+	}
+}
+
+// 巻き戻しで表示パスから取り出したのが最初のホストの版なら、新しい保存を表示
+// パスに戻し、最初の版は退避先の version に移して、その場所を知らせる。
+func TestRestoreNewerSaveReportsWhereEarlierVersionStays(t *testing.T) {
+	dir := t.TempDir()
+	writeMirrorFile(t, dir, "held/version", "save two")
+	writeMirrorFile(t, dir, "work", "save one")
+	first, err := os.Lstat(filepath.Join(dir, "work"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func(file string) string { return filepath.Join(dir, "held", file) }
+	err = restoreNewerSave(held("version"), filepath.Join(dir, "work"), held, first, errHostChanged)
+	var kept *retainedError
+	if !errors.Is(err, errHostChanged) || !errors.As(err, &kept) || !strings.Contains(err.Error(), held("version")) {
+		t.Fatalf("restore: %v", err)
+	}
+	checkMirrorFile(t, dir, "work", "save two")
+	checkMirrorFile(t, dir, "held/version", "save one")
+	if _, err := os.Lstat(held("earlier")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the earlier version also remains under another name: %v", err)
+	}
+}
+
 // 検証用のスナップショットを作っている間に、ホストでディレクトリが Gitlink と
 // してステージされたら、その配下のファイルは VM に送らない。
 func TestSnapshotWorktreeRechecksNewGitlink(t *testing.T) {
@@ -1254,7 +1330,7 @@ func TestSnapshotWorktreeRechecksNewGitlink(t *testing.T) {
 		staged = true
 	}}
 	archive := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !staged {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !staged {
 		t.Fatalf("staged = %v, error = %v", staged, err)
 	}
 	r, err := os.Open(archive)
@@ -1341,7 +1417,7 @@ func TestSnapshotWorktreeRechecksNestedCheckout(t *testing.T) {
 			}
 		}
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !created {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !created {
 		t.Fatalf("created = %v, error = %v", created, err)
 	}
 	entries := readVerificationArchive(t, f, archive)
@@ -1369,7 +1445,7 @@ func TestSnapshotWorktreeRecopiesFileSavedAfterCopy(t *testing.T) {
 			writeMirrorFile(t, f.repo, "a", "a=1")
 		}
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !saved {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !saved {
 		t.Fatalf("saved = %v, error = %v", saved, err)
 	}
 	if got := readVerificationArchive(t, f, archive)["a"]; got.version.digest != sha256.Sum256([]byte("a=1")) {
@@ -1394,7 +1470,7 @@ func TestSnapshotWorktreeRechecksAddedFile(t *testing.T) {
 			writeMirrorFile(t, f.repo, "new_test.go", "package a\n")
 		}
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !added {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !added {
 		t.Fatalf("added = %v, error = %v", added, err)
 	}
 	if _, ok := readVerificationArchive(t, f, archive)["new_test.go"]; !ok {
@@ -1433,7 +1509,7 @@ func TestSnapshotWorktreeRechecksRestoredTrackedFile(t *testing.T) {
 	t.Setenv("AVI_TEST_ARCHIVE", archive)
 	t.Setenv("AVI_TEST_MARKER", marker)
 	t.Setenv("AVI_TEST_TARGET", filepath.Join(f.repo, "settings.json"))
-	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+	if _, err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(marker); err != nil {
@@ -1463,7 +1539,7 @@ func TestMirrorExcludesMovedGitDirectory(t *testing.T) {
 		t.Fatalf("VM hook reached the moved Git directory: %v", err)
 	}
 	archive := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
+	if _, err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
 		t.Fatal(err)
 	}
 	entries := readVerificationArchive(t, f, archive)
@@ -1502,13 +1578,45 @@ func TestMirrorRechecksGitDirectoryBeforePublishing(t *testing.T) {
 		}
 		writeMirrorFile(t, f.repo, ".git", "gitdir: y\n")
 	}}
-	pending, err := f.mirror.Apply(ctx, archive)
+	pending, _, err := f.mirror.Apply(ctx, archive)
 	if !moved || err != nil || !slices.Equal(pending, []string{"y/hooks/post-checkout"}) {
 		t.Fatalf("moved = %v, pending = %v, error = %v", moved, pending, err)
 	}
 	checkMirrorFile(t, f.repo, "a", "VM")
 	if _, err := os.Lstat(filepath.Join(f.repo, "y", "hooks", "post-checkout")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("VM hook reached the moved Git directory: %v", err)
+	}
+}
+
+// セッション中にホストの Git の管理ディレクトリが共有済みのパスへ移されたら、
+// その下のパスを VM 側の削除として扱わず、競合にもしない。除外したパスに VM が
+// 作ったファイルは反映せず、反映しなかった版として知らせる。
+func TestMirrorReportsVMFilesUnderNewExclusions(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "admin/note", "shared")
+	writeMirrorFile(t, f.repo, "a", "a")
+	f.start()
+	if err := os.RemoveAll(filepath.Join(f.repo, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(f.repo, ".git"), filepath.Join(f.repo, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, ".git", "gitdir: admin\n")
+	writeMirrorFile(t, f.vm, "a", "VM")
+	pending, notice, err := f.mirror.Apply(f.ctx, f.snapshot())
+	if err != nil || len(pending) != 0 || notice != "" || len(f.mirror.Unreflected()) != 0 {
+		t.Fatalf("pending = %q, notice = %q, unreflected = %q, error = %v", pending, notice, f.mirror.Unreflected(), err)
+	}
+	checkMirrorFile(t, f.repo, "a", "VM")
+
+	writeMirrorFile(t, f.vm, "admin/new", "VM only")
+	pending, notice, err = f.mirror.Apply(f.ctx, f.snapshot())
+	if err != nil || len(pending) != 0 || !strings.Contains(notice, `"admin/new"`) || !slices.Equal(f.mirror.Unreflected(), []string{"admin/new"}) {
+		t.Fatalf("pending = %q, notice = %q, unreflected = %q, error = %v", pending, notice, f.mirror.Unreflected(), err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.repo, "admin", "new")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("VM file reached the Git directory: %v", err)
 	}
 }
 
@@ -1532,7 +1640,7 @@ func TestSnapshotWorktreeRechecksGitDirectory(t *testing.T) {
 		}
 		writeMirrorFile(t, f.repo, ".git", "gitdir: admin\n")
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !moved {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !moved {
 		t.Fatalf("moved = %v, error = %v", moved, err)
 	}
 	entries := readVerificationArchive(t, f, archive)
@@ -1570,7 +1678,7 @@ func TestSnapshotWorktreeRechecksTemporaryNestedBoundary(t *testing.T) {
 			}
 		}
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !removed {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !removed {
 		t.Fatalf("removed = %v, error = %v", removed, err)
 	}
 	if _, ok := readVerificationArchive(t, f, archive)["nested/old"]; !ok {
@@ -1594,7 +1702,7 @@ func TestSnapshotWorktreeRechecksNewIgnoreRule(t *testing.T) {
 			writeMirrorFile(t, f.repo, ".git/info/exclude", "*-cache\n")
 		}
 	}}
-	if err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !ignored {
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !ignored {
 		t.Fatalf("ignored = %v, error = %v", ignored, err)
 	}
 	entries := readVerificationArchive(t, f, archive)
@@ -1738,16 +1846,52 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 	writeMirrorFile(t, f.repo, "file", "host")
 	writeMirrorFile(t, f.vm, "file", "VM")
 	archive := f.apply("file")
-	// 取り出したホストの版を、エディターが書き込み用に開こうとして待つ。公開を
-	// 続けるのは、その open がリースの解除を求めたことを確かめてから。
-	opened := make(chan *os.File, 1)
-	started := false
-	ctx := publicationContext{f.ctx, func() {
+	ctx, started, opened := openHeldVersionForWriting(t, f)
+	pending, notice, err := f.mirror.Resolve(ctx, archive, "file", false)
+	if !*started || err != nil || len(pending) != 0 || !strings.Contains(notice, ".avi-held-") {
+		t.Fatalf("started = %v, pending = %v, notice = %q, error = %v", *started, pending, notice, err)
+	}
+	checkMirrorFile(t, f.repo, "file", "VM")
+	if w := <-opened; w != nil {
+		w.Close()
+	}
+}
+
+// 自動の反映でも、VM の版を反映できたら、退避した版の場所を知らせる必要が
+// あっても、反映の失敗としては返さず、通知として返す。
+func TestApplyReportsRetainedVersionAsNotice(t *testing.T) {
+	f := newMirrorFixture(t)
+	requireLease(t, f.repo)
+	writeMirrorFile(t, f.repo, "file", "base")
+	f.start()
+	writeMirrorFile(t, f.vm, "file", "VM")
+	archive := f.snapshot()
+	ctx, started, opened := openHeldVersionForWriting(t, f)
+	pending, notice, err := f.mirror.Apply(ctx, archive)
+	if !*started || err != nil || len(pending) != 0 || !strings.Contains(notice, ".avi-held-") {
+		t.Fatalf("started = %v, pending = %v, notice = %q, error = %v", *started, pending, notice, err)
+	}
+	checkMirrorFile(t, f.repo, "file", "VM")
+	if w := <-opened; w != nil {
+		w.Close()
+	}
+	if _, notice, err := f.mirror.Apply(f.ctx, archive); err != nil || notice != "" {
+		t.Fatalf("reflected VM version was not recorded: notice = %q, error = %v", notice, err)
+	}
+}
+
+// openHeldVersionForWriting は、公開の途中で、取り出したホストの版をエディターが
+// 書き込み用に開こうとして待つ状態を作るコンテキストを返す。公開を続けるのは、
+// その open がリースの解除を求めたことを確かめてから。open の結果は opened に届く。
+func openHeldVersionForWriting(t *testing.T, f *mirrorFixture) (ctx publicationContext, started *bool, opened chan *os.File) {
+	opened = make(chan *os.File, 1)
+	started = new(bool)
+	ctx = publicationContext{f.ctx, func() {
 		held, err := filepath.Glob(filepath.Join(f.repo, ".avi-held-*", "version"))
-		if started || err != nil || len(held) != 1 {
+		if *started || err != nil || len(held) != 1 {
 			return
 		}
-		started = true
+		*started = true
 		lease := leasedDescriptor(t, held[0])
 		go func() {
 			w, err := os.OpenFile(held[0], os.O_WRONLY, 0)
@@ -1766,14 +1910,7 @@ func TestResolveReportsRetainedVersionAsNotice(t *testing.T) {
 			}
 		}
 	}}
-	pending, notice, err := f.mirror.Resolve(ctx, archive, "file", false)
-	if !started || err != nil || len(pending) != 0 || !strings.Contains(notice, ".avi-held-") {
-		t.Fatalf("started = %v, pending = %v, notice = %q, error = %v", started, pending, notice, err)
-	}
-	checkMirrorFile(t, f.repo, "file", "VM")
-	if w := <-opened; w != nil {
-		w.Close()
-	}
+	return ctx, started, opened
 }
 
 // leasedDescriptor は、このプロセスで name の読み取りリースを持つ記述子を返す。

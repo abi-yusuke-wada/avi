@@ -606,6 +606,51 @@ func TestVerificationUploadDrainsAfterStalledSave(t *testing.T) {
 	}
 }
 
+// 中断の印を読み切ったら、ゲストは止まった保存の完了を待たずに検証の失敗とし、
+// ホストの猶予の間に、次の要求を同じ接続で読める。
+func TestVerificationUploadAbortDoesNotWaitForStalledSave(t *testing.T) {
+	original := uploadSaveTimeout
+	uploadSaveTimeout = time.Minute
+	t.Cleanup(func() { uploadSaveTimeout = original })
+	size := int64(2 * chunkSize)
+	ctx, cancel := context.WithCancel(context.Background())
+	src := &stallingReader{first: bytes.Repeat([]byte("x"), chunkSize), stalled: make(chan struct{}), release: make(chan struct{})}
+	defer close(src.release)
+	go func() {
+		<-src.stalled
+		cancel()
+	}()
+	var stream bytes.Buffer
+	if sourceErr, wireErr := sendChunks(ctx, &stream, src, size); !errors.Is(sourceErr, context.Canceled) || wireErr != nil {
+		t.Fatalf("source error = %v, transport error = %v", sourceErr, wireErr)
+	}
+	if err := writeFrame(&stream, frame{Operation: "patch"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := newStalledSink(false)
+	defer close(sink.release)
+	done := make(chan error, 1)
+	go func() {
+		localErr, wireErr := saveChunks(&stream, sink, size)
+		if wireErr != nil {
+			done <- fmt.Errorf("transport error: %w", wireErr)
+			return
+		}
+		done <- localErr
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "transfer aborted") {
+			t.Fatalf("aborted upload: %v", err)
+		}
+	case <-time.After(commandCancelGrace):
+		t.Fatal("the aborted upload waited for the stalled save")
+	}
+	if request, err := readFrame(&stream); err != nil || request.Operation != "patch" {
+		t.Fatalf("next request after the aborted upload = %#v, %v", request, err)
+	}
+}
+
 // 検証が残した読み取り専用のディレクトリには、所有者の権限を足す。シンボリック
 // リンクの先と、ワーカーが所有しないディレクトリは変えない。
 func TestMakeDirsWritable(t *testing.T) {
@@ -985,6 +1030,72 @@ func TestSyncFilesystem(t *testing.T) {
 	}
 	if err := syncFilesystem(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("expected an error for a missing checkout")
+	}
+}
+
+// VM のディスクを残す前の quiesce では、コマンドが残したプロセスを止めてから
+// 作業ツリーを書き出す。止められなければ、書き出しを確かめられなかったと返す。
+func TestQuiesceStopsProcessesBeforeSync(t *testing.T) {
+	for _, stopFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop fails %v", stopFails), func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			snapshot := hostEditSnapshot(t, ctx)
+			var stopped, syncedAfterStop atomic.Bool
+			original := syncFilesystem
+			syncFilesystem = func(dir string) error {
+				if stopped.Load() {
+					syncedAfterStop.Store(true)
+				}
+				return original(dir)
+			}
+			t.Cleanup(func() { syncFilesystem = original })
+			stop := func() error {
+				stopped.Store(true)
+				if stopFails {
+					return errors.New("a process did not stop")
+				}
+				return nil
+			}
+			host, guest := net.Pipe()
+			done := make(chan error, 1)
+			go func() { done <- serveGuest(ctx, guest, io.Discard, stop) }()
+			defer func() {
+				host.Close()
+				if err := <-done; err != nil {
+					t.Errorf("serve guest: %v", err)
+				}
+			}()
+			client := NewClient(host)
+			if err := client.Load(ctx, snapshot, ""); err != nil {
+				t.Fatal(err)
+			}
+			onDisk, err := client.Quiesce(ctx)
+			if err != nil || onDisk == stopFails || !syncedAfterStop.Load() {
+				t.Fatalf("quiesce: on disk %v, synced after stopping %v, %v", onDisk, syncedAfterStop.Load(), err)
+			}
+		})
+	}
+}
+
+// countOwnProcesses は、このプロセス自身を数えない。子プロセスは数える。
+func TestCountOwnProcesses(t *testing.T) {
+	before, err := countOwnProcesses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	after, err := countOwnProcesses()
+	if err != nil || after < before+1 {
+		t.Fatalf("processes before %d, after starting a child %d: %v", before, after, err)
 	}
 }
 

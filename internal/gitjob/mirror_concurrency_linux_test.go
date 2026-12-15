@@ -68,7 +68,7 @@ func TestMirrorHoldsChangesWhenParentMovesDuringPublication(t *testing.T) {
 				writeMirrorFile(t, f.repo, name, "editor")
 			}}
 			base := f.mirror.base[name]
-			pending, err := f.mirror.Apply(ctx, archive)
+			pending, _, err := f.mirror.Apply(ctx, archive)
 			var kept *retainedError
 			if action == "replace" && errors.As(err, &kept) && !leaseAvailable(t, f.repo) {
 				// リースを取れない環境では、巻き戻した VM 版を安全に消せないので、

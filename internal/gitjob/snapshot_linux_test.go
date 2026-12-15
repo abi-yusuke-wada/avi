@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -59,7 +61,7 @@ func TestSnapshotRetriesFileReplacedByDirectoryDuringCopy(t *testing.T) {
 		writeMirrorFile(t, repo, "a/b", "child")
 	}}
 	// 前回の公開に "a" と "a/b" の両方があると、両方がコピーの候補になる。
-	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, []string{"a", "a/b"}, nil, rejectNested); err != nil {
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, []string{"a", "a/b"}, nil, rejectNested, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !replaced {
@@ -109,7 +111,7 @@ func TestSnapshotRechecksPathsMissingDuringCopy(t *testing.T) {
 		}
 		step++
 	}}
-	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, nil, nil, rejectNested); err != nil {
+	if _, err := writeRootSnapshot(ctx, repo, archive, io.Discard, nil, nil, rejectNested, nil); err != nil {
 		t.Fatal(err)
 	}
 	if step != 2 {
@@ -140,7 +142,7 @@ func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	verified := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
+	if _, err := f.mirror.SnapshotWorktree(f.ctx, verified); err != nil {
 		t.Fatal(err)
 	}
 	r, err := os.Open(verified)
@@ -153,6 +155,8 @@ func TestSnapshotWorktreeOmitsKeptPrivateHostFile(t *testing.T) {
 	}
 }
 
+// 共有したファイルの親がホストで入れ子のリポジトリになったら、その中は VM に
+// 送らない。省いたパスは、検証の結果に示せるよう返す。
 func TestSnapshotWorktreeOmitsNewNestedCheckout(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "nested/old", "shared initially")
@@ -165,8 +169,9 @@ func TestSnapshotWorktreeOmitsNewNestedCheckout(t *testing.T) {
 	writeMirrorFile(t, f.repo, "nested/old", "nested checkout data")
 	writeMirrorFile(t, f.repo, ".gitignore", "nested/\nplain\n")
 	archive := filepath.Join(f.scratch, "verify.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
-		t.Fatal(err)
+	omitted, err := f.mirror.SnapshotWorktree(f.ctx, archive)
+	if err != nil || !slices.Equal(omitted, []string{"nested/old"}) {
+		t.Fatalf("omitted = %q, error = %v", omitted, err)
 	}
 	r, err := os.Open(archive)
 	if err != nil {
@@ -189,8 +194,9 @@ func TestSnapshotWorktreeOmitsPreviouslySharedGitlinkChildren(t *testing.T) {
 	// Gitlink は、サブモジュールを初期化する前でも、チェックアウトの境界になる。
 	f.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",module")
 	archive := filepath.Join(f.scratch, "verification.tar")
-	if err := f.mirror.SnapshotWorktree(f.ctx, archive); err != nil {
-		t.Fatal(err)
+	omitted, err := f.mirror.SnapshotWorktree(f.ctx, archive)
+	if err != nil || !slices.Equal(omitted, []string{"module"}) {
+		t.Fatalf("omitted = %q, error = %v", omitted, err)
 	}
 	r, err := os.Open(archive)
 	if err != nil {
@@ -378,11 +384,13 @@ func TestExtractSnapshotRejectsEscapes(t *testing.T) {
 }
 
 // Avi が作業ツリーに残した一時ファイルと退避先はスナップショットに入れないが、
-// 同じ接頭辞を持つ利用者のファイルは入れる。
+// 同じ接頭辞を持つ利用者のファイルは、Avi が付けない形式なら入れる。
 func TestSnapshotOmitsOnlyAviScratchFiles(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	writeMirrorFile(t, dir, ".avi-sync-config", "settings\n")
+	writeMirrorFile(t, dir, ".avi-sync-deadbeef", "tracked\n")
+	writeMirrorFile(t, dir, ".avi-held-cafe/notes", "notes\n")
 	writeMirrorFile(t, dir, ".avi-held-backup/notes", "notes\n")
 	writeMirrorFile(t, dir, ".avi-sync-1234567", "staged\n")
 	writeMirrorFile(t, dir, "sub/.avi-sync-0123456789abcdef0123456789abcdef", "staged link\n")
@@ -390,7 +398,7 @@ func TestSnapshotOmitsOnlyAviScratchFiles(t *testing.T) {
 	if _, err := gitOutput(ctx, dir, io.Discard, "init", "--quiet", "--template="); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gitOutput(ctx, dir, io.Discard, "add", ".avi-sync-config"); err != nil {
+	if _, err := gitOutput(ctx, dir, io.Discard, "add", ".avi-sync-config", ".avi-sync-deadbeef"); err != nil {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "snapshot.tar")
@@ -414,8 +422,76 @@ func TestSnapshotOmitsOnlyAviScratchFiles(t *testing.T) {
 		}
 		names = append(names, h.Name)
 	}
-	want := []string{".avi-held-backup/notes", ".avi-sync-config"}
+	want := []string{".avi-held-backup/notes", ".avi-held-cafe/notes", ".avi-sync-config", ".avi-sync-deadbeef"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("snapshot entries %q, want %q", names, want)
+	}
+}
+
+// onCallFrom は、function の中から ctx.Done() が初めて呼ばれたときに run を
+// 実行する。exec.CommandContext は、コマンドを起動するときに Done() を呼ぶ。
+type onCallFrom struct {
+	context.Context
+	function string
+	run      func()
+}
+
+func (c *onCallFrom) Done() <-chan struct{} {
+	if c.run != nil && calledFrom(c.function) {
+		action := c.run
+		c.run = nil
+		action()
+	}
+	return c.Context.Done()
+}
+
+func calledFrom(function string) bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if frame.Function == function {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// 検証用のスナップショットを列挙し直している間に、収録したファイルが同じ名前で
+// 保存し直されたら、名前が一致しても作り直し、保存後の版を収める。
+func TestSnapshotWorktreeRechecksVersionsAfterFinalListing(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "settings.json", "old\n")
+	f.start()
+	saved := false
+	ctx := &onCallFrom{Context: f.ctx, function: "avi/internal/gitjob.recheckVerificationSnapshot", run: func() {
+		writeMirrorFile(t, f.repo, "settings.json", "saved during the listing\n")
+		saved = true
+	}}
+	archive := filepath.Join(f.scratch, "verify.tar")
+	if _, err := f.mirror.SnapshotWorktree(ctx, archive); err != nil || !saved {
+		t.Fatalf("saved = %v, error = %v", saved, err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	archived := tar.NewReader(r)
+	for {
+		h, err := archived.Next()
+		if err != nil {
+			t.Fatalf("settings.json is missing from the snapshot: %v", err)
+		}
+		if h.Name != "settings.json" {
+			continue
+		}
+		content, err := io.ReadAll(archived)
+		if err != nil || string(content) != "saved during the listing\n" {
+			t.Fatalf("snapshot has settings.json %q (%v), want the saved version", content, err)
+		}
+		return
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,9 @@ type guest struct {
 	sent            []string
 	// diskSync は、最後に始めたディスクへの書き出し。終わるまで次を始めない。
 	diskSync *diskSync
+	// stopProcesses は、quiesce の要求で、コマンドが残したプロセスを止める。
+	// nil なら止めない。
+	stopProcesses func() error
 }
 
 // diskSync は、別の goroutine で行うディスクへの書き出し。err は done が
@@ -57,18 +61,24 @@ func Worker(ctx context.Context, devicePath string, log io.Writer) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = port.Close() })
 	defer stop()
-	if err := serve(ctx, port, log); err != nil && ctx.Err() == nil {
+	if err := serveGuest(ctx, port, log, stopOwnProcesses); err != nil && ctx.Err() == nil {
 		return err
 	}
 	return nil
 }
 
-func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) (err error) {
+func serve(ctx context.Context, port io.ReadWriteCloser, log io.Writer) error {
+	return serveGuest(ctx, port, log, nil)
+}
+
+// serveGuest は、ホストの要求を順に処理する。stopProcesses は、quiesce の要求で
+// コマンドが残したプロセスを止める。nil なら止めない。
+func serveGuest(ctx context.Context, port io.ReadWriteCloser, log io.Writer, stopProcesses func() error) (err error) {
 	root, err := os.MkdirTemp("", "avi-worker-")
 	if err != nil {
 		return err
 	}
-	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log}
+	g := guest{root: root, checkout: filepath.Join(root, "checkout"), log: log, stopProcesses: stopProcesses}
 	defer func() {
 		// ロード済みのチェックアウトは消さない。ホストは編集を回収できなかったとき
 		// VM のディスクを残すが、ゲストには接続の終わりが正常な終了かどうか
@@ -232,6 +242,17 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 		}
 		response.Size = int64(len(output))
 		body = bytes.NewReader(output)
+	case "quiesce":
+		// ホストはこの後 VM を止め、ディスクだけを残す。コマンドが残したプロセスを
+		// 止めてから書き出し、その後の書き込みで最終版が変わらないようにする。
+		var stopErr error
+		if g.stopProcesses != nil {
+			if stopErr = g.stopProcesses(); stopErr != nil {
+				fmt.Fprintf(g.log, "stop command processes: %v\n", stopErr)
+			}
+		}
+		synced := g.baseline != "" && g.syncCheckout(ctx)
+		response.Unsynced = stopErr != nil || !synced
 	case "patch", "snapshot":
 		var file *os.File
 		if request.Operation == "snapshot" {
@@ -609,6 +630,73 @@ func (s *diskSync) wait(ctx context.Context) bool {
 			return false
 		}
 	}
+}
+
+// stopProcessesTimeout は、コマンドが残したプロセスが消えるのを待つ上限。
+const stopProcessesTimeout = 5 * time.Second
+
+// stopOwnProcesses は、ワーカーと同じユーザーのほかのプロセスをすべて止め、
+// 消えるまで待つ。VM の中でこのユーザーで動くのはワーカーとコマンドだけなので、
+// コマンドが残したバックグラウンドのプロセス（別のセッションに移ったものも
+// 含む）を止められる。ワーカーだけが VM の中で使う。
+func stopOwnProcesses() error {
+	if os.Geteuid() == 0 {
+		return errors.New("refusing to stop every process as root")
+	}
+	deadline := time.Now().Add(stopProcessesTimeout)
+	for {
+		// Linux の kill(-1) は、呼び出したプロセス自身と init には送らない。
+		if err := syscall.Kill(-1, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("signal command processes: %w", err)
+		}
+		remaining, err := countOwnProcesses()
+		if err != nil {
+			return err
+		}
+		if remaining == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d command processes did not stop", remaining)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// countOwnProcesses は、このプロセスのほかに、同じ実効ユーザーで動いている
+// プロセスの数を返す。ゾンビは書き込めないので数えない。
+func countOwnProcesses() (int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, err
+	}
+	self, uid := strconv.Itoa(os.Getpid()), uint32(os.Geteuid())
+	count := 0
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil || entry.Name() == self {
+			continue
+		}
+		info, err := os.Stat("/proc/" + entry.Name())
+		if err != nil {
+			continue // 調べている間に消えた
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uid {
+			continue
+		}
+		stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// 括弧で囲んだプロセス名には、空白や括弧が入りうる。
+		end := bytes.LastIndexByte(stat, ')')
+		if end < 0 {
+			continue
+		}
+		if fields := strings.Fields(string(stat[end+1:])); len(fields) > 0 && fields[0] != "Z" && fields[0] != "X" {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。

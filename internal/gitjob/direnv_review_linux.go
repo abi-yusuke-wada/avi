@@ -299,10 +299,19 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 			return errDirenvChanged
 		}
 		for _, sub := range subdirs {
-			if _, known := s.dirs[sub]; !known {
+			state, known := s.dirs[sub]
+			if !known {
 				if err := m.scanTree(ctx, s, sub); err != nil {
 					return err
 				}
+				continue
+			}
+			// 状態を確かめた後に、既知の子が別のディレクトリに置き換わったかも
+			// しれない。親は同じなので、親の照合では気づけない。同じディレクトリ
+			// なら読み直さず、別物ならこの公開を保留させる。
+			info, err := os.Lstat(filepath.Join(m.root, sub))
+			if err != nil || !state.sameDirectory(info) {
+				return errDirenvChanged
 			}
 		}
 	}

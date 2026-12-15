@@ -123,3 +123,25 @@ func TestCloseKeepingDiskKeepsBaseImage(t *testing.T) {
 		t.Fatalf("GC root %q -> %q", link, root)
 	}
 }
+
+// Nix デーモンが応答せず nix-store が終わらなくても、GC ルートの登録は上限時間で
+// あきらめてエラーを返す。
+func TestAddGCRootGivesUpOnStalledNixStore(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nexec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "nix-store"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	original := gcRootTimeout
+	gcRootTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { gcRootTimeout = original })
+	start := time.Now()
+	err := addGCRoot(filepath.Join(t.TempDir(), "vm-disk-base"), "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-avi-guest-disk")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled nix-store: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("waited %v for a stalled nix-store", elapsed)
+	}
+}

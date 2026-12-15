@@ -77,32 +77,35 @@ func HeldPaths(archive string) ([]string, error) {
 }
 
 // SnapshotWorktree は、このセッションで共有したファイルを、公開の後に無視対象に
-// なっていても含める。読むのは現在のホストの版。
-func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) error {
+// なっていても含める。読むのは現在のホストの版。omitted は、ホストで
+// サブモジュールや入れ子のリポジトリになったために省いたパス（名前順）。
+// 入れ子のリポジトリの中は VM に送らないので、検証はそれらを含まない。
+func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) (omitted []string, err error) {
 	paths := make([]string, 0, len(m.published))
 	for name := range m.published {
 		paths = append(paths, name)
 	}
 	for attempt := 1; ; attempt++ {
 		if err := m.refreshGitDirs(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		known := len(m.excludes)
-		if _, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes, omitNested); err != nil {
-			return err
+		omitted = nil
+		if _, err := writeRootSnapshot(ctx, m.root, archivePath, m.log, paths, m.excludes, omitNested, &omitted); err != nil {
+			return nil, err
 		}
 		// 書いている間に Git の管理ディレクトリが作業ツリーの中へ移されていたら、
 		// その中身を含んでいるかもしれない。取り直した除外の一覧で作り直す。
 		// 前の場所も除外のまま残る。
 		err := m.refreshGitDirs(ctx)
 		if err == nil && len(m.excludes) == known {
-			return nil
+			return omitted, nil
 		}
 		if removeErr := os.Remove(archivePath); removeErr != nil || err != nil {
-			return errors.Join(err, removeErr)
+			return nil, errors.Join(err, removeErr)
 		}
 		if attempt == snapshotAttempts {
-			return fmt.Errorf("the Git directory moved during the snapshot: %w", errHostChanged)
+			return nil, fmt.Errorf("the Git directory moved during the snapshot: %w", errHostChanged)
 		}
 	}
 }
@@ -139,12 +142,13 @@ func writeSnapshot(ctx context.Context, dir, archivePath string, log io.Writer, 
 	if err != nil {
 		return nil, err
 	}
-	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes, policy)
+	return writeRootSnapshot(ctx, top, archivePath, log, previous, excludes, policy, nil)
 }
 
-func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy) ([]string, error) {
+// omitted が nil でなければ、policy が omitNested のときに省いたパスをそこに返す。
+func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy, omitted *[]string) ([]string, error) {
 	for attempt := 1; ; attempt++ {
-		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes, policy)
+		included, err := writeSnapshotOnce(ctx, root, archivePath, log, previous, excludes, policy, omitted)
 		if err == nil || !errors.Is(err, errHostChanged) || errors.Is(err, errNestedCheckout) || attempt == snapshotAttempts || ctx.Err() != nil {
 			return included, err
 		}
@@ -152,7 +156,7 @@ func writeRootSnapshot(ctx context.Context, root, archivePath string, log io.Wri
 	}
 }
 
-func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy) (included []string, err error) {
+func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writer, previous, excludes []string, policy nestedPolicy, omitted *[]string) (included []string, err error) {
 	names, held, err := snapshotNames(ctx, top, log, excludes, previous, policy)
 	if err != nil {
 		return nil, err
@@ -246,6 +250,10 @@ func writeSnapshotOnce(ctx context.Context, top, archivePath string, log io.Writ
 		}
 		return nil, fmt.Errorf("snapshot %q left a nested checkout during the copy: %w", name, errHostChanged)
 	}
+	if omitted != nil && policy == omitNested {
+		*omitted = append(slices.Clone(held), nested...)
+		sort.Strings(*omitted)
+	}
 	return included, ctx.Err()
 }
 
@@ -278,7 +286,7 @@ func holdNestedPaths(writer *tar.Writer, included, held, nested, previous, exclu
 // 書き込んだパスを確かめ直す。エラーは errHostChanged を包むので、呼び出し側は
 // 列挙からやり直す。検証の結果がどの時点の作業ツリーに当てはまるかを示し、
 // 送ってはいけないファイルを VM に送らないよう、次のことを確かめる。
-//   - コピーし終えたファイルが、その後のコピーの間に保存し直されていない
+//   - コピーし終えたファイルが、その後のコピーと列挙し直しの間に保存し直されていない
 //   - 親ディレクトリが入れ子のチェックアウトになっていない
 //   - 列挙し直しても、対象のパスが最初の列挙（listed）と同じ。コピーの間に
 //     追加されたファイル、無視対象になった未共有のファイル、Gitlink として
@@ -287,6 +295,15 @@ func holdNestedPaths(writer *tar.Writer, included, held, nested, previous, exclu
 // VM 側のスナップショットでは確かめない。VM に残ったプロセスがファイルを書き続ける
 // と、何度作り直しても通らなくなるため。
 func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer, included []string, versions map[string]fs.FileInfo, listed, previous, excludes []string) error {
+	current, _, err := snapshotNames(ctx, top, log, excludes, previous, omitNested)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(current, listed) {
+		return fmt.Errorf("worktree paths changed during the copy: %w", errHostChanged)
+	}
+	// 版は列挙し直した後に確かめる。列挙の間に同じ名前で保存し直されても、名前の
+	// 比較だけでは気づけない。
 	checked := make(map[string]bool)
 	for _, name := range included {
 		current, err := os.Lstat(filepath.Join(top, name))
@@ -306,13 +323,6 @@ func recheckVerificationSnapshot(ctx context.Context, top string, log io.Writer,
 				return fmt.Errorf("recheck snapshot %q: %w", name, err)
 			}
 		}
-	}
-	current, _, err := snapshotNames(ctx, top, log, excludes, previous, omitNested)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(current, listed) {
-		return fmt.Errorf("worktree paths changed during the copy: %w", errHostChanged)
 	}
 	return nil
 }
@@ -742,7 +752,13 @@ func excludedSnapshotPath(name string) bool {
 			return true
 		}
 		if strings.HasPrefix(part, ".env.") || strings.HasSuffix(part, ".env") || strings.HasSuffix(part, ".key") ||
-			aviScratchName(part) || strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") {
+			strings.HasSuffix(part, ".pem") || strings.HasSuffix(part, ".p12") {
+			return true
+		}
+	}
+	// Avi が付ける一時名は大文字と小文字を区別して判定する。
+	for _, part := range strings.Split(name, "/") {
+		if aviScratchName(part) {
 			return true
 		}
 	}
@@ -753,15 +769,22 @@ func excludedSnapshotPath(name string) bool {
 }
 
 // aviScratchName は、Avi が作業ツリーに作る一時ファイルや退避先の名前かを返す。
-// os.CreateTemp と os.MkdirTemp は10進数を、シンボリックリンクの一時名は16進数を
-// 付ける。同じ接頭辞でも、利用者のファイル（.avi-sync-config など）は除かない。
+// 名前は、生成する形式どおりのものに限る。通常ファイルの一時名（os.CreateTemp）と
+// 退避先（os.MkdirTemp）は10進数を、シンボリックリンクの一時名は32桁の16進数を
+// 付ける。同じ接頭辞でも、利用者のファイル（.avi-sync-config や
+// .avi-sync-deadbeef など）は除かない。
 func aviScratchName(part string) bool {
-	for _, prefix := range []string{".avi-sync-", ".avi-held-"} {
-		if rest, ok := strings.CutPrefix(part, prefix); ok && rest != "" && strings.Trim(rest, "0123456789abcdef") == "" {
-			return true
-		}
+	if rest, ok := strings.CutPrefix(part, ".avi-sync-"); ok {
+		return decimalDigits(rest) || (len(rest) == 32 && strings.Trim(rest, "0123456789abcdef") == "")
+	}
+	if rest, ok := strings.CutPrefix(part, ".avi-held-"); ok {
+		return decimalDigits(rest)
 	}
 	return false
+}
+
+func decimalDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 type snapshotReader struct {

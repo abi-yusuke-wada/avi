@@ -85,15 +85,28 @@ func receiveVerifyArchive(r io.Reader, dir string, size int64) (path string, loc
 		localErr, wireErr = readChunks(r, io.Discard, size)
 		return "", errors.Join(err, localErr), wireErr
 	}
-	// 保存が止まっても、残りのチャンクと中断の印を読み続けられるよう、保存は
-	// 別の goroutine に任せる。
-	saving := newBackgroundWriter(file, uploadSaveTimeout)
-	localErr, wireErr = readChunks(r, saving, size)
-	localErr = errors.Join(localErr, saving.Close(), file.Close())
+	localErr, wireErr = saveChunks(r, file, size)
+	localErr = errors.Join(localErr, file.Close())
 	if localErr != nil || wireErr != nil {
 		return "", errors.Join(localErr, os.Remove(file.Name())), wireErr
 	}
 	return file.Name(), nil, nil
+}
+
+// saveChunks は、宣言されたチャンクを読み切り、dst に保存する。保存が止まっても、
+// 残りのチャンクと中断の印を読み続けられるよう、保存は別の goroutine に任せる。
+// dst は閉じない。
+func saveChunks(r io.Reader, dst io.Writer, size int64) (localErr, wireErr error) {
+	saving := newBackgroundWriter(dst, uploadSaveTimeout)
+	localErr, wireErr = readChunks(r, saving, size)
+	if localErr == nil && wireErr == nil {
+		// 検証に使うのは、書き込みと保存の完了を確かめたアーカイブだけ。
+		return saving.Close(), nil
+	}
+	// 中断や失敗した転送のアーカイブは使わないので、止まった保存の完了を待たずに
+	// 応答し、ホストの猶予の間に同じ接続で次の要求を受け付ける。
+	saving.Abandon()
+	return localErr, wireErr
 }
 
 // uploadSaveTimeout は、ゲストが受け取ったチャンクの保存が進まないまま待つ時間の
@@ -158,6 +171,12 @@ func (w *backgroundWriter) Write(data []byte) (int, error) {
 		timer.Stop()
 	}
 	return written, nil
+}
+
+// Abandon は、任せた保存の完了を待たずに、それ以上の書き込みを受け付けなくする。
+// 保存はその後も後ろで続くことがある。Close の代わりに呼ぶ。dst は閉じない。
+func (w *backgroundWriter) Abandon() {
+	close(w.queue)
 }
 
 // Close は、任せた保存が終わるのを timeout を上限に待ち、保存の結果を返す。

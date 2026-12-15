@@ -375,7 +375,9 @@ func restoreNewerSave(saved, dest string, held func(string) string, first fs.Fil
 		// 表示パスに、さらに別の保存が現れた。どちらも上書きしない。
 		return retained(cause, "newer editor save retained at %q and earlier host file at %q after %v: %v", held("version"), held("earlier"), cause, undo)
 	}
-	if err := errors.Join(os.Remove(saved), os.Rename(earlier, saved)); err != nil {
+	// saved は表示パスと同じ版を指す余分な名前で、rename がそれを置き換える。
+	// 旧版の場所は rename の結果だけで決まる。
+	if err := os.Rename(earlier, saved); err != nil {
 		return retained(cause, "newer editor save restored; earlier host file retained at %q after %v: %v", held("earlier"), cause, err)
 	}
 	return retained(cause, "newer editor save restored; earlier host file retained at %q after %v", held("version"), cause)

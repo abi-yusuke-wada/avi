@@ -62,10 +62,12 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 			os.Remove(guestArchive)
 		}
 	}()
-	if err := w.publishArchive(ctx, guestArchive); err != nil {
-		return vmproto.Result{}, err
+	notice, err := w.publishArchive(ctx, guestArchive)
+	if err != nil {
+		// 競合で検証できなくても、反映できた版について知らせることは伝える。
+		return vmproto.Result{Output: noticeNote(notice)}, err
 	}
-	note := heldNote(guestArchive)
+	note := heldNote(guestArchive) + noticeNote(notice)
 	if command == "" {
 		return vmproto.Result{Output: "No pending file conflicts." + note}, nil
 	}
@@ -75,9 +77,12 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	}
 	defer os.RemoveAll(dir)
 	archive := filepath.Join(dir, "worktree.tar")
-	if err := w.mirror.SnapshotWorktree(ctx, archive); err != nil {
+	omitted, err := w.mirror.SnapshotWorktree(ctx, archive)
+	if err != nil {
 		return vmproto.Result{}, fmt.Errorf("snapshot worktree for verification: %w", err)
 	}
+	// 入れ子のリポジトリの中は VM に送らない。検証がそれらを含まないことを伝える。
+	note += omittedNote(omitted)
 	result, err := w.guest.Verify(ctx, archive, command)
 	result.Output += note
 	if errors.Is(err, vmproto.ErrConnectionBroken) {
@@ -90,7 +95,7 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	// 独立したチェックアウトでテストを動かす間に、エディターが再び保存しうる。
 	// テストした入力が今も一致する場合だけ、現在の結果として報告する。
 	current := filepath.Join(dir, "after-tests.tar")
-	if err := w.mirror.SnapshotWorktree(ctx, current); err != nil {
+	if _, err := w.mirror.SnapshotWorktree(ctx, current); err != nil {
 		return result, fmt.Errorf("recheck worktree after verification: %w", err)
 	}
 	before, err := fileDigest(ctx, archive)
@@ -144,18 +149,21 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	defer os.Remove(archive)
 	pending, notice, resolveErr := w.mirror.Resolve(ctx, archive, path, keepHost)
 	review, reviewErr := w.conflictReview(ctx, archive, pending)
+	var applied string
 	if errors.Is(reviewErr, gitjob.ErrReviewChanged) {
 		// Resolve が確かめたのは 1 つのパスだけ。利用者が前の比較を読んでいる
 		// 間に、保留中の別のファイルも変わったかもしれない。
-		review, reviewErr = w.applyAndReview(ctx, archive)
+		review, applied, reviewErr = w.applyAndReview(ctx, archive)
 	}
 	if resolveErr != nil {
-		return vmproto.Result{Output: review}, errors.Join(resolveErr, reviewErr)
+		return vmproto.Result{Output: review + noticeNote(applied)}, errors.Join(resolveErr, reviewErr)
 	}
 	message := fmt.Sprintf("Resolved %q.", path)
-	if notice != "" {
-		// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
-		message += " Note: " + notice + "."
+	// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
+	for _, n := range []string{notice, applied} {
+		if n != "" {
+			message += " Note: " + n + "."
+		}
 	}
 	if review != "" {
 		message += " " + review
@@ -163,8 +171,9 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	return vmproto.Result{Output: message}, reviewErr
 }
 
-// publish は、VM の作業ファイルを手元へ反映する。VM が保留したパスがあれば、
-// その旨を伝える文も返す。
+// publish は、VM の作業ファイルを手元へ反映する。VM が保留したパスや、反映
+// できたうえで知らせること（退避した版の場所など）があれば、その旨を伝える文も
+// 返す。
 func (w *liveWorktree) publish(ctx context.Context) (string, error) {
 	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
@@ -172,7 +181,30 @@ func (w *liveWorktree) publish(ctx context.Context) (string, error) {
 	}
 	defer os.Remove(archive)
 	note := heldNote(archive)
-	return note, w.publishArchive(ctx, archive)
+	notice, err := w.publishArchive(ctx, archive)
+	return note + noticeNote(notice), err
+}
+
+// noticeNote は、反映できたうえで知らせることを、コマンドの出力に添える文にする。
+func noticeNote(notice string) string {
+	if notice == "" {
+		return ""
+	}
+	return "\nNote: " + notice + ".\n"
+}
+
+// omittedNote は、ホストでサブモジュールや入れ子のリポジトリになったために、
+// 検証用のチェックアウトから省いたパスを伝える文を返す。
+func omittedNote(omitted []string) string {
+	if len(omitted) == 0 {
+		return ""
+	}
+	const shown = 10
+	list := quotedList(omitted[:min(len(omitted), shown)])
+	if len(omitted) > shown {
+		list += fmt.Sprintf(" and %d more", len(omitted)-shown)
+	}
+	return fmt.Sprintf("\nThe verification checkout omits %s: the host worktree has a submodule or nested repository there, so the tests did not see those files.\n", list)
 }
 
 // heldNote は、VM がサブモジュールや入れ子のリポジトリとして保留したパスを
@@ -194,15 +226,16 @@ func quotedList(names []string) string {
 }
 
 // publishFinal は、終了時に VM の作業ファイルを手元へ反映する。反映しきれなかった
-// VM の版（競合として保留したものなど）があれば、その版を含むスナップショットを
-// 成果物の保存先に残す。changes.patch はこれより前に採取するので、その後に VM の
-// プロセスが変えた版はここにしかない。captured は、終了時の VM の作業ファイルを
-// すべて取得できたか。取得できなかったか、VM が保留したパス（サブモジュールや
-// 入れ子のリポジトリ）があれば、呼び出し側は VM のディスクを残す。
-func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, err error) {
+// VM の版（競合として保留したものや、ホストが同期から外したパスの下のもの）が
+// あれば、その版を含むスナップショットを成果物の保存先に残す。changes.patch は
+// これより前に採取するので、その後に VM のプロセスが変えた版はここにしかない。
+// captured は、終了時の VM の作業ファイルをすべて取得できたか。取得できなかったか、
+// VM が保留したパス（サブモジュールや入れ子のリポジトリ）があれば、呼び出し側は
+// VM のディスクを残す。notice は、反映できたうえで知らせること。
+func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, notice string, err error) {
 	archive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	// VM がサブモジュールや入れ子のリポジトリとして保留したパスの中身は、
 	// スナップショットにない。VM のディスクにしか残らないので、取得できなかった
@@ -212,24 +245,32 @@ func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, err err
 	if heldErr == nil && len(held) != 0 {
 		heldErr = fmt.Errorf("the VM has a submodule or nested repository at %s, which Avi did not reflect", quotedList(held))
 	}
-	if err := w.publishArchive(ctx, archive); err != nil {
-		return captured, fmt.Errorf("%w; the final VM worktree is saved at %q", errors.Join(heldErr, err), archive)
+	notice, err = w.publishArchive(ctx, archive)
+	// ホストが同期から外したパスの下にある VM の版は、手元へ反映していない。
+	// スナップショットにはあるので、それを残す。
+	if unreflected := w.mirror.Unreflected(); err == nil && len(unreflected) != 0 {
+		err = fmt.Errorf("the host excludes %s from the session, so Avi did not reflect the VM version", quotedList(unreflected))
 	}
-	return captured, errors.Join(heldErr, os.Remove(archive))
+	if err != nil {
+		return captured, notice, fmt.Errorf("%w; the final VM worktree is saved at %q", errors.Join(heldErr, err), archive)
+	}
+	return captured, notice, errors.Join(heldErr, os.Remove(archive))
 }
 
-func (w *liveWorktree) publishArchive(ctx context.Context, archive string) error {
-	review, err := w.applyAndReview(ctx, archive)
+// publishArchive は、archive を手元へ反映する。競合は、利用者への依頼として
+// エラーに含める。notice は、反映できたうえで知らせること。
+func (w *liveWorktree) publishArchive(ctx context.Context, archive string) (notice string, err error) {
+	review, notice, err := w.applyAndReview(ctx, archive)
 	if review != "" {
-		return errors.Join(err, errors.New(review))
+		return notice, errors.Join(err, errors.New(review))
 	}
-	return err
+	return notice, err
 }
 
-func (w *liveWorktree) applyAndReview(ctx context.Context, archive string) (string, error) {
-	conflicts, err := w.mirror.Apply(ctx, archive)
+func (w *liveWorktree) applyAndReview(ctx context.Context, archive string) (review, notice string, err error) {
+	conflicts, notice, err := w.mirror.Apply(ctx, archive)
 	review, reviewErr := w.conflictReview(ctx, archive, conflicts)
-	return review, errors.Join(err, reviewErr)
+	return review, notice, errors.Join(err, reviewErr)
 }
 
 func (w *liveWorktree) conflictReview(ctx context.Context, archive string, paths []string) (string, error) {

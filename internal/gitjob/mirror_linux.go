@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -36,6 +38,9 @@ type Mirror struct {
 	published map[string]bool // ホストと共有したパス。後で無視対象になった未追跡のファイルも含む
 	pending   map[string]mirrorConflict
 	review    hostReviewPolicy
+	// unreflected は、最後の Apply で、除外したパスの下にあるために反映しなかった
+	// VM の版のパス（名前順）。記録した版と同じものは含めない。
+	unreflected []string
 }
 
 type fileVersion struct {
@@ -140,6 +145,13 @@ func readMirrorArchive(ctx context.Context, f *os.File, excludes []string) (map[
 // readMirrorSnapshot は、readMirrorArchive と同じく検証したうえで、VM の同期用
 // スナップショットが保留したパスも返す。保留したパスの下に項目があれば拒否する。
 func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ map[string]mirrorEntry, held []string, err error) {
+	return readMirrorSnapshotTo(ctx, f, excludes, nil)
+}
+
+// readMirrorSnapshotTo は readMirrorSnapshot と同じだが、excluded が nil でなければ、
+// excludes の下にあるため反映しない通常ファイルとシンボリックリンクの版も記録する。
+// その項目は、ほかの項目との整合を確かめない。
+func readMirrorSnapshotTo(ctx context.Context, f *os.File, excludes []string, excluded map[string]fileVersion) (_ map[string]mirrorEntry, held []string, err error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
@@ -189,6 +201,20 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 		}
 		payloadEnd = offset + h.Size
 		if excludedFromSession(h.Name, excludes) {
+			if excluded != nil && !isHeldHeader(h) {
+				switch h.Typeflag {
+				case tar.TypeReg, tar.TypeRegA:
+					v := fileVersion{kind: tar.TypeReg, executable: fs.FileMode(h.Mode) & 0111}
+					hash := sha256.New()
+					if _, err := io.Copy(hash, t); err != nil {
+						return nil, nil, err
+					}
+					copy(v.digest[:], hash.Sum(nil))
+					excluded[h.Name] = v
+				case tar.TypeSymlink:
+					excluded[h.Name] = fileVersion{kind: tar.TypeSymlink, target: h.Linkname}
+				}
+			}
 			continue
 		}
 		if _, dup := entries[h.Name]; dup || heldSet[h.Name] {
@@ -245,10 +271,18 @@ func readMirrorSnapshot(ctx context.Context, f *os.File, excludes []string) (_ m
 }
 
 // Apply は、完了した VM の変更を、Git のインデックスに書き込まずにホストの
-// 作業ツリーへ反映する。手元の編集と重なるパスは保留のままにする。
-func (m *Mirror) Apply(ctx context.Context, archive string) ([]string, error) {
-	conflicts, _, err := m.reconcile(ctx, archive, "", false)
-	return conflicts, err
+// 作業ツリーへ反映する。手元の編集と重なるパスは保留のままにする。反映できた
+// うえで知らせること（退避した版の場所や、ホストが同期から外したために反映
+// しなかった VM のファイル）は、エラーとは分けて notice に返す。
+func (m *Mirror) Apply(ctx context.Context, archive string) (conflicts []string, notice string, err error) {
+	return m.reconcile(ctx, archive, "", false)
+}
+
+// Unreflected は、最後の Apply で、ホストが同期から外したパス（Git の管理
+// ディレクトリや成果物の保存先）の下にあるために反映しなかった VM の版の
+// パスを返す。その版は VM のスナップショットにしかない。
+func (m *Mirror) Unreflected() []string {
+	return slices.Clone(m.unreflected)
 }
 
 // Resolve は、最後の競合で見たホストの版と VM の版そのものに対する、利用者の
@@ -354,7 +388,8 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	defer contents.Close()
 	// VM が保留したパス（サブモジュールや入れ子のリポジトリ）とその下は、
 	// スナップショットに中身がない。手元の版も、記録した版も変えない。
-	want, held, err := readMirrorSnapshot(ctx, contents, m.excludes)
+	excluded := make(map[string]fileVersion)
+	want, held, err := readMirrorSnapshotTo(ctx, contents, m.excludes, excluded)
 	if err != nil {
 		return m.conflicts(), "", err
 	}
@@ -364,8 +399,24 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	}
 	defer root.Close()
 	if resolving != "" {
+		if excludedFromSession(resolving, m.excludes) {
+			// 競合を報告した後に、ホストがこのパスを同期から外した。VM の版は
+			// 反映できない。手元の版を選べば、競合だけを外す。
+			if !keepHost {
+				return m.conflicts(), "", fmt.Errorf("the host now excludes %q from the session (Git metadata or Avi's session files), so Avi cannot reflect the VM version", resolving)
+			}
+			delete(m.pending, resolving)
+			return m.conflicts(), "", nil
+		}
 		if excludedFromSession(resolving, held) {
-			return m.conflicts(), "", fmt.Errorf("the VM has %q in a submodule or nested repository, which Avi does not reflect", resolving)
+			if !keepHost {
+				return m.conflicts(), "", fmt.Errorf("the VM has %q in a submodule or nested repository, which Avi does not reflect", resolving)
+			}
+			// VM の版はスナップショットにないので、受け入れたとは記録しない。後続の
+			// コマンドを止めている競合だけを外す。VM の版が後で届き、なお手元と
+			// 異なれば、改めて競合になる。
+			delete(m.pending, resolving)
+			return m.conflicts(), "", nil
 		}
 		guest := want[resolving]
 		host, err := m.observeHost(ctx, root, resolving)
@@ -410,14 +461,29 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		return m.conflicts(), reflected, nil
 	}
 
+	// ホストが同期から外したパス（セッション中に移された Git の管理ディレクトリ
+	// など）は、アーカイブを読むときに除いた。VM 側の削除として扱わず、既存の
+	// 競合からも外す。VM の版が記録した版と異なれば、反映しなかった版として
+	// 知らせる。
+	m.unreflected = m.unreflected[:0]
+	for name, version := range excluded {
+		if m.base[name] != version {
+			m.unreflected = append(m.unreflected, name)
+		}
+	}
+	sort.Strings(m.unreflected)
+	var notices []string
+	if len(m.unreflected) != 0 {
+		notices = append(notices, fmt.Sprintf("Avi did not reflect the VM version of %s to the host worktree: the host excludes these paths from the session (Git metadata or Avi's session files)", quoteNames(m.unreflected)))
+	}
 	for name := range m.pending {
-		if !excludedFromSession(name, held) && m.base[name] == want[name].version {
+		if excludedFromSession(name, m.excludes) || (!excludedFromSession(name, held) && m.base[name] == want[name].version) {
 			delete(m.pending, name)
 		}
 	}
 	var names []string
 	for name := range m.base {
-		if _, ok := want[name]; !ok && !excludedFromSession(name, held) {
+		if _, ok := want[name]; !ok && !excludedFromSession(name, held) && !excludedFromSession(name, m.excludes) {
 			names = append(names, name)
 		}
 	}
@@ -470,8 +536,8 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		}
 		var notice *publishedNotice
 		if errors.As(err, &notice) {
-			// 反映はできた。退避した版の場所だけを知らせる。
-			retained = append(retained, fmt.Errorf("reflect VM change to %q: %w", name, notice))
+			// 反映はできた。失敗とは分けて、退避した版の場所だけを知らせる。
+			notices = append(notices, fmt.Sprintf("reflected the VM change to %q; %v", name, notice))
 			err = nil
 		}
 		var kept *retainedError
@@ -491,7 +557,15 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		}
 		m.record(name, e.version, e.version.kind != 0)
 	}
-	return m.conflicts(), "", nil
+	return m.conflicts(), strings.Join(notices, "; "), nil
+}
+
+func quoteNames(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 var errHostChanged = errors.New("host path changed")
@@ -908,7 +982,7 @@ func (m *Mirror) applyFile(ctx context.Context, root *os.File, name string, base
 		return err
 	}
 	if want.version.kind == 0 {
-		pruneEmptyParents(root, name)
+		pruneEmptyParents(root, name, parent)
 	}
 	if published != nil {
 		return published
@@ -1021,18 +1095,30 @@ func stageMirrorFile(ctx context.Context, dir string, current fileVersion, perm 
 
 // 消したファイルのディレクトリのうち、新たに空になったものだけを、深い順に
 // 消す。Rmdir は、シンボリックリンクと、ホストにしかないファイルを含む
-// ディレクトリには手を付けない。
-func pruneEmptyParents(root *os.File, name string) {
+// ディレクトリには手を付けない。pinned は、削除に使った親ディレクトリ。各段で、
+// その名前の今の項目が、pinned か、その前の段で消したディレクトリを含んでいた
+// ディレクトリと同じときだけ消す。利用者が親を移して同じ名前に作った別の空の
+// ディレクトリは残す。
+func pruneEmptyParents(root *os.File, name string, pinned *os.File) {
+	expected, err := pinned.Stat()
+	if err != nil {
+		return
+	}
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
 		p, err := mirrorParent(root, dir, false)
 		if err != nil {
 			return
 		}
-		err = syscall.Rmdir(fmt.Sprintf("/proc/self/fd/%d/%s", p.Fd(), path.Base(dir)))
+		entry := fmt.Sprintf("/proc/self/fd/%d/%s", p.Fd(), path.Base(dir))
+		removed := false
+		if current, err := os.Lstat(entry); err == nil && os.SameFile(current, expected) {
+			removed = syscall.Rmdir(entry) == nil
+		}
+		expected, err = p.Stat()
 		if p != root {
 			p.Close()
 		}
-		if err != nil {
+		if !removed || err != nil {
 			return
 		}
 	}

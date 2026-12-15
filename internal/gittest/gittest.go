@@ -31,6 +31,13 @@ func isolateGlobalConfig() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// TMPDIR が相対パスでも、別の作業ディレクトリで動く Git がこの設定を読める
+	// よう、絶対パスにする。
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", errors.Join(err, os.RemoveAll(dir))
+	}
+	dir = abs
 	excludes := filepath.Join(dir, "ignore")
 	config := filepath.Join(dir, "config")
 	err = os.WriteFile(excludes, nil, 0o600)
