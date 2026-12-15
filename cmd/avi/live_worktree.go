@@ -33,19 +33,23 @@ type liveWorktree struct {
 }
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
+	var before string
 	if w.mirror.HasConflicts() {
 		// 利用者がエディターで手作業で編集して、すでに解消しているかもしれない。
 		// そうでなければ、利用者が版を選ぶまで次の VM のコマンドを保留する。
-		if _, err := w.publish(ctx); err != nil {
-			return vmproto.Result{}, err
+		held, notice, err := w.publish(ctx)
+		if err != nil {
+			return vmproto.Result{Output: held + notice}, err
 		}
+		// 保留したパスは、コマンドの後の反映でも伝える。
+		before = notice
 	}
 	result, err := w.guest.Run(ctx, command)
 	// 持ち時間をすべて使い切ったコマンドも、編集をしているかもしれない。
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	note, publishErr := w.publish(publishCtx)
-	result.Output += note
+	held, notice, publishErr := w.publish(publishCtx)
+	result.Output += held + before + notice
 	return result, errors.Join(err, publishErr)
 }
 
@@ -71,15 +75,16 @@ func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Resu
 	if command == "" {
 		return vmproto.Result{Output: "No pending file conflicts." + note}, nil
 	}
+	// 検証の準備に失敗しても、反映はもう済んでいる。その通知は返す。
 	dir, err := os.MkdirTemp(w.scratch, "verify-")
 	if err != nil {
-		return vmproto.Result{}, err
+		return vmproto.Result{Output: note}, err
 	}
 	defer os.RemoveAll(dir)
 	archive := filepath.Join(dir, "worktree.tar")
 	omitted, err := w.mirror.SnapshotWorktree(ctx, archive)
 	if err != nil {
-		return vmproto.Result{}, fmt.Errorf("snapshot worktree for verification: %w", err)
+		return vmproto.Result{Output: note}, fmt.Errorf("snapshot worktree for verification: %w", err)
 	}
 	// 入れ子のリポジトリの中は VM に送らない。検証がそれらを含まないことを伝える。
 	note += omittedNote(omitted)
@@ -139,8 +144,8 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	if w.reviewID == "" || reviewID != w.reviewID {
 		// 利用者の判断からツールの呼び出しまでの間に、反映によって保留中の版が
 		// 置き換わることがある。やり直す前に、現在のレビューを見せる。
-		_, err := w.publish(ctx)
-		return vmproto.Result{}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), err)
+		held, notice, err := w.publish(ctx)
+		return vmproto.Result{Output: held + notice}, errors.Join(errors.New("the decision does not match the current review; ask the user again"), err)
 	}
 	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
@@ -171,18 +176,17 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	return vmproto.Result{Output: message}, reviewErr
 }
 
-// publish は、VM の作業ファイルを手元へ反映する。VM が保留したパスや、反映
-// できたうえで知らせること（退避した版の場所など）があれば、その旨を伝える文も
-// 返す。
-func (w *liveWorktree) publish(ctx context.Context) (string, error) {
+// publish は、VM の作業ファイルを手元へ反映する。held は、VM が保留したパスを
+// 伝える文。notice は、反映できたうえで知らせること（退避した版の場所など）を
+// 伝える文。どちらも、反映が途中で失敗しても返す。
+func (w *liveWorktree) publish(ctx context.Context) (held, notice string, err error) {
 	archive, err := w.guestSnapshot(ctx, w.scratch)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer os.Remove(archive)
-	note := heldNote(archive)
-	notice, err := w.publishArchive(ctx, archive)
-	return note + noticeNote(notice), err
+	n, err := w.publishArchive(ctx, archive)
+	return heldNote(archive), noticeNote(n), err
 }
 
 // noticeNote は、反映できたうえで知らせることを、コマンドの出力に添える文にする。
@@ -228,7 +232,8 @@ func quotedList(names []string) string {
 // publishFinal は、終了時に VM の作業ファイルを手元へ反映する。反映しきれなかった
 // VM の版（競合として保留したものや、ホストが同期から外したパスの下のもの）が
 // あれば、その版を含むスナップショットを成果物の保存先に残す。changes.patch は
-// これより前に採取するので、その後に VM のプロセスが変えた版はここにしかない。
+// これより前に採取する。コマンドが残したプロセスを止めきれなかった場合、その後に
+// 変わった版はここにしかない。
 // captured は、終了時の VM の作業ファイルをすべて取得できたか。取得できなかったか、
 // VM が保留したパス（サブモジュールや入れ子のリポジトリ）があれば、呼び出し側は
 // VM のディスクを残す。notice は、反映できたうえで知らせること。

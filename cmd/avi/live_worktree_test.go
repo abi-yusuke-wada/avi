@@ -599,8 +599,79 @@ func TestLiveWorktreeReportsPathsOmittedFromVerification(t *testing.T) {
 	}}
 	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
 	result, err := w.Verify(ctx, "make test")
-	if err != nil || !strings.Contains(result.Output, `The verification checkout omits "module/note"`) || !slices.Equal(tested, []string{"plain"}) {
+	if err != nil || !strings.Contains(result.Output, `The verification checkout omits "module"`) || !slices.Equal(tested, []string{"plain"}) {
 		t.Fatalf("tested %q, result = %#v, error = %v", tested, result, err)
+	}
+}
+
+// 反映した後でツールが止まっても、反映できたうえで知らせることは結果に含める。
+// 検証の準備の失敗、競合を残したままのコマンド、古いレビュー ID の判断が対象。
+func TestLiveWorktreeKeepsNoticesWhenStopped(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	reserved := filepath.Join(host, "session")
+	if err := os.Mkdir(reserved, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(host, "plain"), []byte("base"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard, reserved); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard, reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(scratch, "vm")
+	if _, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	guestVersion := func(name, plain string) string {
+		t.Helper()
+		for path, content := range map[string]string{"plain": plain, "session/made-by-vm": "VM only"} {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(vm, path)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(vm, path), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		archive := filepath.Join(scratch, name)
+		if err := gitjob.Snapshot(ctx, vm, archive, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return archive
+	}
+	const note = `Note: Avi did not reflect the VM version of "session/made-by-vm"`
+	guest := &worktreeTestGuest{archive: guestVersion("first.tar", "VM")}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: filepath.Join(scratch, "missing"), out: out}
+	result, err := w.Verify(ctx, "make test")
+	if err == nil || !strings.Contains(result.Output, note) {
+		t.Fatalf("verification that could not start: result = %#v, error = %v", result, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(host, "plain")); err != nil || string(data) != "VM" {
+		t.Fatalf("VM edit before the failed verification: %q, %v", data, err)
+	}
+	w.scratch = scratch
+	if err := os.WriteFile(filepath.Join(host, "plain"), []byte("host"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest.archive = guestVersion("second.tar", "VM again")
+	if _, err := w.Run(ctx, "edit"); err == nil {
+		t.Fatal("the conflicting edit was not reported")
+	}
+	calls := guest.calls
+	result, err = w.Run(ctx, "next")
+	if err == nil || guest.calls != calls || !strings.Contains(result.Output, note) {
+		t.Fatalf("command held by the conflict: calls %d, result = %#v, error = %v", guest.calls-calls, result, err)
+	}
+	result, err = w.Resolve(ctx, "plain", true, "review-stale.diff")
+	if err == nil || !strings.Contains(err.Error(), "does not match the current review") || !strings.Contains(result.Output, note) {
+		t.Fatalf("decision for a stale review: result = %#v, error = %v", result, err)
 	}
 }
 

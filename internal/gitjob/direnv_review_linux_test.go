@@ -442,6 +442,40 @@ func TestEnvrcScanRejectsKnownChildReplacedBeforeParentReread(t *testing.T) {
 	}
 }
 
+// 親を読み直す前に、状態を確かめ終えた既知の子に .envrc が足されても、子は同じ
+// ディレクトリのまま。その変化も見落とさずに読み直す。
+func TestEnvrcScanRereadsKnownChildChangedBeforeParentReread(t *testing.T) {
+	original := racySlack
+	racySlack = 20 * time.Millisecond
+	t.Cleanup(func() { racySlack = original })
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "d/sub/file", "x")
+	f.start()
+	time.Sleep(100 * time.Millisecond)
+	scan, err := f.mirror.newEnvrcScan(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	writeMirrorFile(t, f.repo, "d/added", "x")
+	// 状態の確認で記録の数だけ ctx.Err() を呼んだ後、d を読み直す直前に
+	// d/sub/.envrc を足す。
+	calls, added := 0, false
+	ctx := publicationContext{f.ctx, func() {
+		calls++
+		if calls == len(scan.dirs)+1 {
+			added = true
+			writeMirrorFile(t, f.repo, "d/sub/.envrc", "use flake\n")
+		}
+	}}
+	if err := f.mirror.refreshEnvrcScan(ctx, scan); err != nil || !added {
+		t.Fatalf("reread with a changed known child: added %v, %v", added, err)
+	}
+	if !scan.names["d/sub/.envrc"] {
+		t.Fatalf("the .envrc added to a known child was missed: %v", scan.sortedNames())
+	}
+}
+
 // 成果物の保存先を作業ツリーの中にしても、そこに置いた .envrc は direnv の探索に
 // 入れる。その依存先はたどらないので、VM の変更をすべて確認させる。
 func TestMirrorReviewsAllForEnvrcInOutputDirectory(t *testing.T) {

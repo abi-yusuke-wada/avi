@@ -1071,32 +1071,54 @@ func TestQuiesceStopsProcessesBeforeSync(t *testing.T) {
 			if err := client.Load(ctx, snapshot, ""); err != nil {
 				t.Fatal(err)
 			}
-			onDisk, err := client.Quiesce(ctx)
-			if err != nil || onDisk == stopFails || !syncedAfterStop.Load() {
-				t.Fatalf("quiesce: on disk %v, synced after stopping %v, %v", onDisk, syncedAfterStop.Load(), err)
+			processesStopped, synced, err := client.Quiesce(ctx)
+			if err != nil || processesStopped == stopFails || !synced || !syncedAfterStop.Load() {
+				t.Fatalf("quiesce: processes stopped %v, synced %v, synced after stopping %v, %v", processesStopped, synced, syncedAfterStop.Load(), err)
 			}
 		})
 	}
 }
 
-// countOwnProcesses は、このプロセス自身を数えない。子プロセスは数える。
-func TestCountOwnProcesses(t *testing.T) {
-	before, err := countOwnProcesses()
-	if err != nil {
-		t.Fatal(err)
-	}
+// ownProcesses は、このプロセス自身を含めない。子プロセスは、動いている間は
+// 含め、ゾンビになったら含めない。同じユーザーのほかのプロセスの増減には
+// よらずに確かめる。
+func TestOwnProcesses(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	waited := false
 	defer func() {
-		cmd.Process.Kill()
-		cmd.Wait()
+		if !waited {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
 	}()
-	after, err := countOwnProcesses()
-	if err != nil || after < before+1 {
-		t.Fatalf("processes before %d, after starting a child %d: %v", before, after, err)
+	pids, err := ownProcesses()
+	if err != nil || !slices.Contains(pids, cmd.Process.Pid) || slices.Contains(pids, os.Getpid()) {
+		t.Fatalf("own processes %v (child %d, self %d): %v", pids, cmd.Process.Pid, os.Getpid(), err)
 	}
+	// 待たずにおくと、止めた子はゾンビとして残る。
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		pids, err := ownProcesses()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(pids, cmd.Process.Pid) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stopped child %d is still listed: %v", cmd.Process.Pid, pids)
+		}
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", cmd.Process.Pid)); err != nil {
+		t.Fatalf("the child was reaped before the check, so the zombie case was not exercised: %v", err)
+	}
+	cmd.Wait()
+	waited = true
 }
 
 // ディスクへの書き出しが遅れても、コマンドの応答は期限までに返し、接続を保つ。

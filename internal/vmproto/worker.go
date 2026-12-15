@@ -243,16 +243,17 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 		response.Size = int64(len(output))
 		body = bytes.NewReader(output)
 	case "quiesce":
-		// ホストはこの後 VM を止め、ディスクだけを残す。コマンドが残したプロセスを
-		// 止めてから書き出し、その後の書き込みで最終版が変わらないようにする。
+		// ホストはこの後、終了時の成果物を取り、VM を止める。コマンドが残した
+		// プロセスを止めてから書き出し、その後の書き込みで最終版が変わらない
+		// ようにする。
 		var stopErr error
 		if g.stopProcesses != nil {
 			if stopErr = g.stopProcesses(); stopErr != nil {
 				fmt.Fprintf(g.log, "stop command processes: %v\n", stopErr)
 			}
 		}
-		synced := g.baseline != "" && g.syncCheckout(ctx)
-		response.Unsynced = stopErr != nil || !synced
+		response.Running = stopErr != nil
+		response.Unsynced = g.baseline == "" || !g.syncCheckout(ctx)
 	case "patch", "snapshot":
 		var file *os.File
 		if request.Operation == "snapshot" {
@@ -649,31 +650,32 @@ func stopOwnProcesses() error {
 		if err := syscall.Kill(-1, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("signal command processes: %w", err)
 		}
-		remaining, err := countOwnProcesses()
+		remaining, err := ownProcesses()
 		if err != nil {
 			return err
 		}
-		if remaining == 0 {
+		if len(remaining) == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%d command processes did not stop", remaining)
+			return fmt.Errorf("%d command processes did not stop", len(remaining))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-// countOwnProcesses は、このプロセスのほかに、同じ実効ユーザーで動いている
-// プロセスの数を返す。ゾンビは書き込めないので数えない。
-func countOwnProcesses() (int, error) {
+// ownProcesses は、このプロセスのほかに、同じ実効ユーザーで動いているプロセスの
+// ID を返す。ゾンビは書き込めないので含めない。
+func ownProcesses() ([]int, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	self, uid := strconv.Itoa(os.Getpid()), uint32(os.Geteuid())
-	count := 0
+	self, uid := os.Getpid(), uint32(os.Geteuid())
+	var pids []int
 	for _, entry := range entries {
-		if _, err := strconv.Atoi(entry.Name()); err != nil || entry.Name() == self {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == self {
 			continue
 		}
 		info, err := os.Stat("/proc/" + entry.Name())
@@ -693,10 +695,10 @@ func countOwnProcesses() (int, error) {
 			continue
 		}
 		if fields := strings.Fields(string(stat[end+1:])); len(fields) > 0 && fields[0] != "Z" && fields[0] != "X" {
-			count++
+			pids = append(pids, pid)
 		}
 	}
-	return count, nil
+	return pids, nil
 }
 
 // syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。

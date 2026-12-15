@@ -32,7 +32,8 @@ type nestedPolicy int
 const (
 	// rejectNested は、スナップショットを作らずにエラーを返す。
 	rejectNested nestedPolicy = iota
-	// omitNested は、黙って省く。検証用のスナップショットで使う。
+	// omitNested は、中を入れずに省き、省いたパスを呼び出し側に返す。検証用の
+	// スナップショットで使う。
 	omitNested
 	// holdNested は、そのパスに保留の印を入れる。受け取る側は、そのパスと下の
 	// ファイルを変えない。VM の同期用のスナップショットで使う。
@@ -390,8 +391,8 @@ func excludedFromSession(name string, excludes []string) bool {
 }
 
 // snapshotNames は、スナップショットに入れるパスを返す。held は、policy が
-// rejectNested 以外のときに見つけた Gitlink と、holdNested のときに見つけた
-// 入れ子のリポジトリ。どちらの下のパスも names に入れない。
+// rejectNested 以外のときに見つけた Gitlink と、追跡されていない入れ子の
+// リポジトリ。どちらの下のパスも names に入れない。
 func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, previous []string, policy nestedPolicy) (names, held []string, err error) {
 	tracked, err := gitOutput(ctx, root, log, "ls-files", "--stage", "-z")
 	if err != nil {
@@ -439,10 +440,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	for _, name := range strings.Split(strings.TrimSuffix(string(untracked), "\x00"), "\x00") {
 		if name != "" && !excludedSnapshotPath(name) && !excludedFromSession(name, excludes) {
 			if strings.HasSuffix(name, "/") {
-				switch policy {
-				case omitNested:
-					continue
-				case holdNested:
+				// 検証用（omitNested）でも、中を送らないパスとして返し、省いた
+				// ことを伝えられるようにする。
+				if policy != rejectNested {
 					held = append(held, strings.TrimSuffix(name, "/"))
 					continue
 				}

@@ -288,7 +288,13 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 			return err
 		}
 	}
+	// 読み直す（予定の）ディレクトリ。各ディレクトリを読み直すのは 1 回まで。
+	scheduled := make(map[string]bool, len(reread))
 	for _, c := range reread {
+		scheduled[c.dir] = true
+	}
+	for i := 0; i < len(reread); i++ {
+		c := reread[i]
 		subdirs, err := m.scanDir(ctx, s, c.dir)
 		if err != nil {
 			return err
@@ -307,11 +313,16 @@ func (m *Mirror) refreshEnvrcScan(ctx context.Context, s *envrcScan) error {
 				continue
 			}
 			// 状態を確かめた後に、既知の子が別のディレクトリに置き換わったかも
-			// しれない。親は同じなので、親の照合では気づけない。同じディレクトリ
-			// なら読み直さず、別物ならこの公開を保留させる。
+			// しれない。親は同じなので、親の照合では気づけない。別物ならこの公開を
+			// 保留させる。同じディレクトリでも、中に .envrc が足されるなどして
+			// 変わっていれば読み直す。
 			info, err := os.Lstat(filepath.Join(m.root, sub))
 			if err != nil || !state.sameDirectory(info) {
 				return errDirenvChanged
+			}
+			if !scheduled[sub] && !state.unchanged(info) {
+				scheduled[sub] = true
+				reread = append(reread, change{sub, info, nil})
 			}
 		}
 	}

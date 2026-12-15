@@ -187,6 +187,36 @@ func TestSnapshotWorktreeOmitsNewNestedCheckout(t *testing.T) {
 	}
 }
 
+// セッション中にホストで作った、共有していない入れ子のリポジトリも、中を送らずに
+// 省いたパスとして返す。
+func TestSnapshotWorktreeReportsUnsharedNestedRepository(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "plain", "shared")
+	f.start()
+	clone := filepath.Join(f.repo, "clone")
+	writeMirrorFile(t, f.repo, "clone/file", "nested checkout data")
+	if _, err := gitOutput(f.ctx, clone, io.Discard, "init", "--quiet", "--template="); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(f.scratch, "verify.tar")
+	omitted, err := f.mirror.SnapshotWorktree(f.ctx, archive)
+	if err != nil || !slices.Equal(omitted, []string{"clone"}) {
+		t.Fatalf("omitted = %q, error = %v", omitted, err)
+	}
+	r, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	entries, err := readMirrorArchive(f.ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries["plain"].version.kind != tar.TypeReg {
+		t.Fatalf("verification snapshot contains unexpected files: %v", entries)
+	}
+}
+
 func TestSnapshotWorktreeOmitsPreviouslySharedGitlinkChildren(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "module/previous", "shared")

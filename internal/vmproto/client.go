@@ -93,15 +93,15 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 }
 
 // Quiesce は、ゲストに、コマンドが残したプロセスを止めさせてから、作業ツリーを
-// ディスクに書き出させる。VM を止めてディスクだけを残す直前に呼び、この後は
-// ゲストでコマンドを動かさないこと。止めたうえでの書き出しを確かめられたかを
-// 返す。
-func (c *Client) Quiesce(ctx context.Context) (bool, error) {
+// ディスクに書き出させる。終了時の成果物を取る前に呼び、この後はゲストで
+// コマンドを動かさないこと。stopped は、プロセスを止めきれたか。synced は、
+// その後に作業ツリーをディスクに書き出せたと確かめられたか。
+func (c *Client) Quiesce(ctx context.Context) (stopped, synced bool, err error) {
 	response, err := c.exchange(ctx, frame{Operation: "quiesce"}, nil, io.Discard, 0, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return !response.Unsynced, nil
+	return !response.Running, !response.Unsynced, nil
 }
 
 // EditsOnDisk は、最後のコマンドの編集をゲストがディスクに書き出したと確かめられたか

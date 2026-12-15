@@ -139,21 +139,16 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
 	// 切れても、そこから編集を取り出せる。
 	keepDisk := false
+	// 終了時の成果物を取る前に、コマンドが残したプロセスをゲストに止めさせ、
+	// 作業ツリーをディスクに書き出させたか。
+	onDisk := false
 	defer func() {
 		if !keepDisk {
 			jobErr = errors.Join(jobErr, vm.Close())
 			return
 		}
-		// VM を止めると、ディスクに書き出していない編集は失われる。止める前に、
-		// コマンドが残したプロセスをゲストに止めさせ、作業ツリーの最終版を
-		// ディスクに書き出させる。接続が切れていれば頼めないので、確かめられた
-		// 範囲を伝える。
-		quiesceCtx, cancelQuiesce := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		onDisk, quiesceErr := client.Quiesce(quiesceCtx)
-		cancelQuiesce()
-		if quiesceErr != nil {
-			fmt.Fprintf(runLog, "quiesce VM before keeping its disk: %v\n", quiesceErr)
-		}
+		// VM を止めると、ディスクに書き出していない編集は失われる。接続が切れて
+		// いて書き出しを頼めなかったなどの場合は、確かめられた範囲を伝える。
 		disk, err := vm.CloseKeepingDisk(out)
 		unsynced := ""
 		switch {
@@ -188,7 +183,8 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		defer cancel()
 		captured, notice, err := worktree.publishFinal(publishCtx)
 		if !captured {
-			// changes.patch の後に VM のプロセスが変えた版は、ディスクにしか残らない。
+			// changes.patch にない版（入れ子のリポジトリの中身や、止めきれなかった
+			// プロセスがその後に変えた版）は、ディスクにしか残らない。
 			keepDisk = true
 		}
 		if notice != "" {
@@ -208,6 +204,23 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 			return
 		}
 		fmt.Fprintln(stdout, "Changes:", path)
+	}()
+	// ツールを閉じた後、changes.patch と終了時の作業ファイルを取る前に、コマンドが
+	// 残したプロセスを止める。止めずにおくと、取った後の書き込みはどの成果物にも
+	// 入らず、VM を止めると失われる。
+	defer func() {
+		quiesceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		stopped, synced, err := client.Quiesce(quiesceCtx)
+		onDisk = stopped && synced
+		if err != nil {
+			// 接続が切れていれば、この後の保存も失敗して VM のディスクを残す。
+			fmt.Fprintf(runLog, "quiesce VM before saving its final changes: %v\n", err)
+			return
+		}
+		if !stopped {
+			fmt.Fprintln(stderr, "Warning: the VM could not stop processes its commands left running, so changes.patch and the final VM worktree may miss files those processes change after Avi saves them.")
+		}
 	}()
 
 	bridgeDir := filepath.Join(scratch, "mcp")

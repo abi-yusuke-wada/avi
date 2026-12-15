@@ -31,6 +31,9 @@ type frame struct {
 	// Unsynced は、run と quiesce の応答で、作業ツリーの編集をゲストのディスクに
 	// 書き出せたと確かめられなかったことを表す。
 	Unsynced bool `json:"unsynced,omitempty"`
+	// Running は、quiesce の応答で、コマンドが残したプロセスを止めきれなかった
+	// ことを表す。
+	Running bool `json:"running,omitempty"`
 }
 
 func readFrame(r io.Reader) (frame, error) {

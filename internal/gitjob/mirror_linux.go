@@ -273,7 +273,8 @@ func readMirrorSnapshotTo(ctx context.Context, f *os.File, excludes []string, ex
 // Apply は、完了した VM の変更を、Git のインデックスに書き込まずにホストの
 // 作業ツリーへ反映する。手元の編集と重なるパスは保留のままにする。反映できた
 // うえで知らせること（退避した版の場所や、ホストが同期から外したために反映
-// しなかった VM のファイル）は、エラーとは分けて notice に返す。
+// しなかった VM のファイル）は、エラーとは分けて notice に返す。途中で失敗
+// しても、それまでの notice は返す。
 func (m *Mirror) Apply(ctx context.Context, archive string) (conflicts []string, notice string, err error) {
 	return m.reconcile(ctx, archive, "", false)
 }
@@ -473,6 +474,9 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 	}
 	sort.Strings(m.unreflected)
 	var notices []string
+	// 途中で失敗しても、それまでに反映して知らせること（退避した版の場所など）は
+	// 返す。反映した版は記録したので、やり直しても同じ通知は出ない。
+	defer func() { notice = strings.Join(notices, "; ") }()
 	if len(m.unreflected) != 0 {
 		notices = append(notices, fmt.Sprintf("Avi did not reflect the VM version of %s to the host worktree: the host excludes these paths from the session (Git metadata or Avi's session files)", quoteNames(m.unreflected)))
 	}
@@ -557,7 +561,7 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 		}
 		m.record(name, e.version, e.version.kind != 0)
 	}
-	return m.conflicts(), strings.Join(notices, "; "), nil
+	return m.conflicts(), "", nil
 }
 
 func quoteNames(names []string) string {

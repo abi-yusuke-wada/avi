@@ -1880,6 +1880,43 @@ func TestApplyReportsRetainedVersionAsNotice(t *testing.T) {
 	}
 }
 
+// 一括反映が途中で止まっても、それまでに反映して退避した版の場所は返す。反映した
+// 版は記録したので、やり直しても同じ通知は出ない。
+func TestApplyReturnsNoticesWhenStoppedPartway(t *testing.T) {
+	f := newMirrorFixture(t)
+	requireLease(t, f.repo)
+	writeMirrorFile(t, f.repo, "a", "base")
+	writeMirrorFile(t, f.repo, "z", "base")
+	f.start()
+	writeMirrorFile(t, f.vm, "a", "VM")
+	writeMirrorFile(t, f.vm, "z", "VM")
+	archive := f.snapshot()
+	held, started, opened := openHeldVersionForWriting(t, f)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	before := f.mirror.base["a"]
+	// a を反映して記録した後、z に進む前に取り消す。
+	stopping := publicationContext{ctx, func() {
+		held.check()
+		if *started && f.mirror.base["a"] != before {
+			cancel()
+		}
+	}}
+	_, notice, err := f.mirror.Apply(stopping, archive)
+	if !*started || !errors.Is(err, context.Canceled) || !strings.Contains(notice, `"a"`) || !strings.Contains(notice, ".avi-held-") {
+		t.Fatalf("started = %v, notice = %q, error = %v", *started, notice, err)
+	}
+	checkMirrorFile(t, f.repo, "a", "VM")
+	checkMirrorFile(t, f.repo, "z", "base")
+	if w := <-opened; w != nil {
+		w.Close()
+	}
+	if _, notice, err := f.mirror.Apply(f.ctx, archive); err != nil || notice != "" {
+		t.Fatalf("retry: notice = %q, error = %v", notice, err)
+	}
+	checkMirrorFile(t, f.repo, "z", "VM")
+}
+
 // openHeldVersionForWriting は、公開の途中で、取り出したホストの版をエディターが
 // 書き込み用に開こうとして待つ状態を作るコンテキストを返す。公開を続けるのは、
 // その open がリースの解除を求めたことを確かめてから。open の結果は opened に届く。
