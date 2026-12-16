@@ -20,7 +20,7 @@ type liveGuest interface {
 	Run(context.Context, string) (vmproto.Result, error)
 	Snapshot(context.Context, io.WriteCloser) error
 	Verify(context.Context, string, string) (vmproto.Result, error)
-	Import(context.Context, string) (vmproto.ImportResult, error)
+	Import(context.Context, string, int) (vmproto.ImportResult, error)
 }
 
 // VM のツールの中継は、要求を順に処理する。コマンドの前に、手元だけで変えた
@@ -32,6 +32,9 @@ type liveWorktree struct {
 	scratch  string
 	out      string
 	reviewID string // 現在の競合について公開した成果物のベース名
+	// unsavedImports は、host-imports.patch に書けなかった取り込みの差分。次の
+	// 取り込みと終了時に書き直す。
+	unsavedImports []byte
 }
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
@@ -52,66 +55,94 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	held, notice, publishErr := w.publish(publishCtx)
+	if result.Notice != "" {
+		result.Output += "\n" + result.Notice + "\n"
+	}
 	result.Output += imported + held + before + notice
 	return result, errors.Join(err, publishErr)
 }
 
 // importHost は、最後に手元と VM で一致した版から手元だけで変えたパスを、
 // コマンドの前に VM に取り込む。取り込んだ差分は成果物の host-imports.patch に
-// 追記する。取り込んだパスと、VM 側も変えていたために取り込まなかったパスを
-// 伝える文を返す。取り込めなくても、コマンドは実行する。
+// 追記する。取り込んだパスと、取り込まなかったパスを伝える文を返す。取り込め
+// なくても、コマンドは実行する。
 func (w *liveWorktree) importHost(ctx context.Context) string {
 	imp, err := w.mirror.PrepareImport(ctx, w.scratch)
 	if err != nil {
 		return fmt.Sprintf("\nAvi could not check the host worktree for changes to import into the VM before this command: %v\n", err)
 	}
 	if imp == nil {
-		return ""
+		return w.saveImports()
 	}
 	defer imp.Close()
-	result, err := w.guest.Import(ctx, imp.Archive)
+	result, err := w.guest.Import(ctx, imp.Archive, len(imp.Changes))
 	if err != nil {
-		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command: %v\n", err)
+		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command: %v\n", err) + w.saveImports()
 	}
 	w.mirror.FinishImport(imp, result.Refused)
-	note := importNote(imp.Changes, result.Refused)
-	if len(result.Patch) != 0 {
-		if err := appendArtifact(filepath.Join(w.out, "host-imports.patch"), result.Patch); err != nil {
-			note += fmt.Sprintf("\nAvi could not record the imported host changes in host-imports.patch: %v\n", err)
+	w.unsavedImports = append(w.unsavedImports, result.Patch...)
+	note := importNote(imp.Changes, result)
+	if result.PatchOmitted {
+		note += "\nhost-imports.patch does not include these imported changes because the diff is too large.\n"
+	}
+	return note + w.saveImports()
+}
+
+// saveImports は、まだ書けていない取り込みの差分を host-imports.patch に追記し、
+// 書けなかったときに伝える文を返す。途中まで書けたら、その分を切り詰めて
+// 次に書き直す。
+func (w *liveWorktree) saveImports() string {
+	if err := w.flushImports(); err != nil {
+		return fmt.Sprintf("\nAvi could not record the imported host changes in host-imports.patch and will try again: %v\n", err)
+	}
+	return ""
+}
+
+func (w *liveWorktree) flushImports() error {
+	if len(w.unsavedImports) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(w.out, "host-imports.patch"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err == nil {
+		_, err = f.Write(w.unsavedImports)
+		if err != nil {
+			err = errors.Join(err, f.Truncate(info.Size()))
 		}
 	}
-	return note
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	w.unsavedImports = nil
+	return nil
 }
 
 // importNote は、コマンドの前に VM に取り込んだ手元の変更を伝える文を返す。
-func importNote(changes []gitjob.HostChange, refused []string) string {
-	skip := make(map[string]bool, len(refused))
-	for _, name := range refused {
-		skip[name] = true
-	}
-	var imported []string
-	for _, c := range changes {
-		if !skip[c.Path] {
+// Claude が読み直せるよう、取り込んだパスは省略しない。
+func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string {
+	var imported, refused []string
+	for i, c := range changes {
+		if i < len(result.Refused) && result.Refused[i] {
+			refused = append(refused, strconv.Quote(c.Path))
+		} else {
 			imported = append(imported, fmt.Sprintf("%q (%s)", c.Path, c.Change))
 		}
 	}
 	var note string
-	if len(imported) != 0 {
-		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM and committed them in the VM repository: %s. Read these files again before editing them.\n", shortList(imported))
+	switch {
+	case len(imported) == 0:
+	case result.GitError == "":
+		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM and committed them in the VM repository: %s. Read these files again before editing them.\n", strings.Join(imported, ", "))
+	default:
+		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM: %s. Read these files again before editing them. Avi could not commit them in the VM repository, so Git commands that restore files, such as git checkout or git stash, could revert them; Avi tries again before the next command: %s\n", strings.Join(imported, ", "), result.GitError)
 	}
 	if len(refused) != 0 {
-		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM version changed too. Avi reports a conflict after the command if the versions still differ.\n", shortList(quoted(refused)))
+		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM changed or staged these paths too, or a process still has them open for writing. Avi reports a conflict after the command if both sides changed a file.\n", shortList(refused))
 	}
 	return note
-}
-
-func appendArtifact(name string, data []byte) error {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	return errors.Join(err, f.Close())
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
@@ -225,8 +256,11 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{Output: review + noticeNote(applied)}, errors.Join(resolveErr, reviewErr)
 	}
 	message := fmt.Sprintf("Resolved %q.", path)
-	if keepHost {
+	switch {
+	case keepHost && w.mirror.Shared(path):
 		message += " Avi imports the host version into the VM before the next command."
+	case keepHost:
+		message += " The VM keeps its version: the session excludes this path from sync."
 	}
 	// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
 	for _, n := range []string{notice, applied} {
@@ -311,6 +345,11 @@ func quoted(names []string) []string {
 // VM が保留したパス（サブモジュールや入れ子のリポジトリ）があれば、呼び出し側は
 // VM のディスクを残す。notice は、反映できたうえで知らせること。
 func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, notice string, err error) {
+	if flushErr := w.flushImports(); flushErr != nil {
+		defer func() {
+			err = errors.Join(err, fmt.Errorf("host-imports.patch lacks some imported host changes: %w", flushErr))
+		}()
+	}
 	archive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
 		return false, "", err

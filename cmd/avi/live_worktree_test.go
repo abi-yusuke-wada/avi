@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -217,24 +219,12 @@ func (g worktreeTestGuest) Verify(_ context.Context, archive, cmd string) (vmpro
 
 // Import は、VM のスナップショットが固定なので、送られたパスをすべて、VM 側も
 // 変えていたものとして書き込まない。
-func (g worktreeTestGuest) Import(_ context.Context, archive string) (vmproto.ImportResult, error) {
-	f, err := os.Open(archive)
-	if err != nil {
-		return vmproto.ImportResult{}, err
+func (g worktreeTestGuest) Import(_ context.Context, _ string, entries int) (vmproto.ImportResult, error) {
+	refused := make([]bool, entries)
+	for i := range refused {
+		refused[i] = true
 	}
-	defer f.Close()
-	var result vmproto.ImportResult
-	r := tar.NewReader(f)
-	for {
-		h, err := r.Next()
-		if errors.Is(err, io.EOF) {
-			return result, nil
-		}
-		if err != nil {
-			return vmproto.ImportResult{}, err
-		}
-		result.Refused = append(result.Refused, h.Name)
-	}
+	return vmproto.ImportResult{Refused: refused}, nil
 }
 
 // Claude がテストを書く間に、エディターが本体のファイルを変える。テストは
@@ -713,6 +703,7 @@ func TestFileDigestHonorsCancellation(t *testing.T) {
 type checkoutTestGuest struct {
 	vm, baseline string
 	run          func(vm string) vmproto.Result
+	gitError     string // 空でなければ、HEAD への記録に失敗したことにする
 }
 
 func (g *checkoutTestGuest) Run(context.Context, string) (vmproto.Result, error) {
@@ -739,10 +730,17 @@ func (g *checkoutTestGuest) Verify(context.Context, string, string) (vmproto.Res
 	return vmproto.Result{}, errors.New("not used")
 }
 
-func (g *checkoutTestGuest) Import(ctx context.Context, archive string) (vmproto.ImportResult, error) {
-	result, err := gitjob.ImportHostChanges(ctx, g.vm, g.baseline, archive, io.Discard)
+func (g *checkoutTestGuest) Import(ctx context.Context, archive string, _ int) (vmproto.ImportResult, error) {
+	result, err := gitjob.ImportHostChanges(ctx, g.vm, g.baseline, archive, gitjob.ImportOptions{}, io.Discard)
+	if err != nil {
+		return vmproto.ImportResult{}, err
+	}
 	g.baseline = result.Baseline
-	return vmproto.ImportResult{Refused: result.Refused, Patch: result.Patch}, err
+	imported := vmproto.ImportResult{Refused: result.Refused, Patch: result.Patch, GitError: g.gitError}
+	if g.gitError == "" {
+		err = gitjob.ProtectImported(ctx, g.vm, g.baseline, result.Records, io.Discard)
+	}
+	return imported, err
 }
 
 // コマンドの前に、手元だけで変えたファイルを VM に取り込み、コマンドはその版を
@@ -814,9 +812,85 @@ func TestLiveWorktreeImportsHostChangesBeforeCommand(t *testing.T) {
 	if _, err := w.Resolve(ctx, "b.txt", true, w.reviewID); err != nil {
 		t.Fatal(err)
 	}
-	guest.run = func(string) vmproto.Result { return vmproto.Result{} }
+	guest.run = func(vm string) vmproto.Result {
+		seen = read(vm, "b.txt")
+		return vmproto.Result{}
+	}
 	result, err = w.Run(ctx, "next")
-	if err != nil || !strings.Contains(result.Output, `"b.txt" (edited)`) || read(vm, "b.txt") != "host\n" {
-		t.Fatalf("after keeping the host version: VM b.txt %q, output %q, %v", read(vm, "b.txt"), result.Output, err)
+	if err != nil || !strings.Contains(result.Output, `"b.txt" (edited)`) || seen != "host\n" {
+		t.Fatalf("after keeping the host version: the command saw %q in b.txt, output %q, %v", seen, result.Output, err)
+	}
+}
+
+// host-imports.patch に書けなかった差分は、次の機会に書き直す。HEAD に記録
+// できなかったときは、コミットしたとは伝えない。
+func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(t.TempDir(), "vm")
+	baseline, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest := &checkoutTestGuest{vm: vm, baseline: baseline, gitError: "index.lock exists", run: func(string) vmproto.Result { return vmproto.Result{} }}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	// 書き込み先の空きがない。
+	patchPath := filepath.Join(out, "host-imports.patch")
+	if err := os.Symlink("/dev/full", patchPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := w.Run(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`imported the user's host changes into the VM: "a.txt" (edited)`, "could not commit them in the VM repository", "index.lock exists", "could not record the imported host changes in host-imports.patch"} {
+		if !strings.Contains(result.Output, want) {
+			t.Fatalf("output lacks %q: %q", want, result.Output)
+		}
+	}
+	if strings.Contains(result.Output, "committed them") {
+		t.Fatalf("output claims the import was committed: %q", result.Output)
+	}
+	if err := os.Remove(patchPath); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := w.Run(ctx, "second"); err != nil || strings.Contains(result.Output, "host-imports.patch") {
+		t.Fatalf("second run: %q, %v", result.Output, err)
+	}
+	if patch, err := os.ReadFile(patchPath); err != nil || !strings.Contains(string(patch), "+host") {
+		t.Fatalf("host-imports.patch: %q, %v", patch, err)
+	}
+}
+
+// 取り込んだパスは、Claude が読み直せるよう、多くても省略しない。
+func TestImportNoteListsEveryImportedPath(t *testing.T) {
+	var changes []gitjob.HostChange
+	for i := range 12 {
+		changes = append(changes, gitjob.HostChange{Path: fmt.Sprintf("file-%02d", i), Change: "edited"})
+	}
+	note := importNote(changes, vmproto.ImportResult{Refused: make([]bool, len(changes))})
+	for _, c := range changes {
+		if !strings.Contains(note, strconv.Quote(c.Path)) {
+			t.Fatalf("note lacks %q: %s", c.Path, note)
+		}
+	}
+	if strings.Contains(note, "more") {
+		t.Fatalf("note shortens the list: %s", note)
 	}
 }

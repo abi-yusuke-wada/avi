@@ -34,6 +34,8 @@ type Client struct {
 type Result struct {
 	Output   string
 	ExitCode int
+	// Notice は、コマンドの出力とは別に、ゲストが伝えること。
+	Notice string
 }
 
 func NewClient(conn net.Conn) *Client {
@@ -94,26 +96,64 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 
 // ImportResult は、手元の変更を VM に取り込んだ結果。
 type ImportResult struct {
-	// Refused は、VM 側も変えていたなどの理由で書き込まなかったパス。
-	Refused []string
+	// Refused は、アーカイブの項目と同じ順で、VM 側も変えていたなどの理由で
+	// 書き込まなかった項目を示す。
+	Refused []bool
 	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
 	Patch []byte
+	// PatchOmitted は、差分が大きすぎて受け取らなかったことを表す。
+	PatchOmitted bool
+	// GitError は、取り込んだ版を VM の HEAD とインデックスに記録できなかった
+	// 理由。空なら記録できた。ゲストは次のコマンドの前にやり直す。
+	GitError string
 }
 
 // Import は、gitjob の PrepareImport が作ったアーカイブを、ゲストの作業ツリーに
-// 書き込ませる。ゲストは、取り込んだ版を終了時のパッチの基準に足す。
-func (c *Client) Import(ctx context.Context, archivePath string) (ImportResult, error) {
+// 書き込ませる。entries はアーカイブの項目の数。ゲストは、取り込んだ版を終了時の
+// パッチの基準に足す。応答の本文は、項目ごとに 1 ビットで書き込まなかったかを
+// 示す列と、その後の差分。
+func (c *Client) Import(ctx context.Context, archivePath string, entries int) (ImportResult, error) {
+	if entries <= 0 {
+		return ImportResult{}, errors.New("import archive has no entries")
+	}
 	file, size, err := openArchive(archivePath)
 	if err != nil {
 		return ImportResult{}, err
 	}
 	defer file.Close()
-	var patch bytes.Buffer
-	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &patch, maxPatch, nil)
+	refusedSize := (entries + 7) / 8
+	var body bytes.Buffer
+	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &body, int64(refusedSize)+maxPatch, nil)
 	if err != nil {
 		return ImportResult{}, err
 	}
-	return ImportResult{Refused: response.Refused, Patch: patch.Bytes()}, nil
+	data := body.Bytes()
+	if len(data) < refusedSize {
+		return ImportResult{}, fmt.Errorf("guest import response has %d bytes, fewer than the %d-byte list of refused entries", len(data), refusedSize)
+	}
+	result := ImportResult{Refused: decodeRefused(data[:refusedSize], entries), PatchOmitted: response.PatchOmitted, GitError: response.GitError}
+	if len(data) > refusedSize {
+		result.Patch = data[refusedSize:]
+	}
+	return result, nil
+}
+
+func encodeRefused(refused []bool) []byte {
+	bits := make([]byte, (len(refused)+7)/8)
+	for i, r := range refused {
+		if r {
+			bits[i/8] |= 1 << (i % 8)
+		}
+	}
+	return bits
+}
+
+func decodeRefused(bits []byte, entries int) []bool {
+	refused := make([]bool, entries)
+	for i := range refused {
+		refused[i] = bits[i/8]&(1<<(i%8)) != 0
+	}
+	return refused
 }
 
 // Quiesce は、ゲストに、コマンドが残したプロセスを止めさせてから、作業ツリーを
@@ -155,7 +195,7 @@ func (c *Client) command(ctx context.Context, request frame, body io.Reader) (Re
 	if err != nil && f.Operation == "" {
 		code = -1
 	}
-	return Result{Output: output.String(), ExitCode: code}, errors.Join(ctx.Err(), err)
+	return Result{Output: output.String(), ExitCode: code, Notice: f.Notice}, errors.Join(ctx.Err(), err)
 }
 
 // Snapshot は、どの経路でも出力先を閉じる。閉じるのに成功したことも受領の

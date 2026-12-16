@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -1060,7 +1061,7 @@ func TestQuiesceStopsProcessesBeforeSync(t *testing.T) {
 			}
 			host, guest := net.Pipe()
 			done := make(chan error, 1)
-			go func() { done <- serveGuest(ctx, guest, io.Discard, stop) }()
+			go func() { done <- serveGuest(ctx, guest, io.Discard, guestProcesses{stop: stop}) }()
 			defer func() {
 				host.Close()
 				if err := <-done; err != nil {
@@ -1427,7 +1428,7 @@ func TestImportHostChangesBeforeCommand(t *testing.T) {
 		}
 	}
 	git("init", "-q")
-	for name, content := range map[string]string{"code.txt": "base\n", "other.txt": "base\n"} {
+	for name, content := range map[string]string{"code.txt": "base\n", "other.txt": "base\n", "locked.txt": "base\n"} {
 		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1440,9 +1441,18 @@ func TestImportHostChangesBeforeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 取り込みの間はプロセスを止める。locked.txt は、止めたプロセスが書き込み用に
+	// 開いていることにする。
+	var paused, resumed atomic.Int32
+	pause := func() (func(), func(fs.FileInfo) bool, error) {
+		paused.Add(1)
+		return func() { resumed.Add(1) }, func(info fs.FileInfo) bool {
+			return filepath.Base(info.Name()) == "locked.txt"
+		}, nil
+	}
 	host, guest := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- serveGuest(ctx, guest, io.Discard, nil) }()
+	go func() { done <- serveGuest(ctx, guest, io.Discard, guestProcesses{pause: pause}) }()
 	defer func() {
 		host.Close()
 		if err := <-done; err != nil {
@@ -1453,17 +1463,22 @@ func TestImportHostChangesBeforeCommand(t *testing.T) {
 	if err := client.Load(ctx, snapshot, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("host edit\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"code.txt", "locked.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("host edit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	imp, err := mirror.PrepareImport(ctx, t.TempDir())
-	if err != nil || imp == nil {
+	if err != nil || imp == nil || len(imp.Changes) != 2 || imp.Changes[1].Path != "locked.txt" {
 		t.Fatalf("prepare import: %v, %v", imp, err)
 	}
 	defer imp.Close()
-	result, err := client.Import(ctx, imp.Archive)
-	if err != nil || len(result.Refused) != 0 || !strings.Contains(string(result.Patch), "+host edit\n") {
-		t.Fatalf("import: refused %q, patch %q, %v", result.Refused, result.Patch, err)
+	result, err := client.Import(ctx, imp.Archive, len(imp.Changes))
+	if err != nil || !slices.Equal(result.Refused, []bool{false, true}) || result.GitError != "" || !strings.Contains(string(result.Patch), "+host edit\n") {
+		t.Fatalf("import: refused %v, git error %q, patch %q, %v", result.Refused, result.GitError, result.Patch, err)
+	}
+	if paused.Load() != 1 || resumed.Load() != 1 {
+		t.Fatalf("paused %d times and resumed %d times", paused.Load(), resumed.Load())
 	}
 	run, err := client.Run(ctx, "cat code.txt && echo VM edit > other.txt")
 	if err != nil || run.ExitCode != 0 || run.Output != "host edit\n" {
@@ -1475,5 +1490,50 @@ func TestImportHostChangesBeforeCommand(t *testing.T) {
 	}
 	if strings.Contains(patch.String(), "code.txt") || !strings.Contains(patch.String(), "+VM edit\n") {
 		t.Fatalf("patch after import:\n%s", patch.String())
+	}
+}
+
+// 拒否した項目は、ヘッダーではなく本文に 1 項目 1 ビットで入れる。
+func TestRefusedEntriesRoundTrip(t *testing.T) {
+	refused := make([]bool, 7000)
+	for i := range refused {
+		refused[i] = i%3 == 0
+	}
+	bits := encodeRefused(refused)
+	if len(bits) != 875 || !slices.Equal(decodeRefused(bits, len(refused)), refused) {
+		t.Fatalf("round trip of %d entries in %d bytes failed", len(refused), len(bits))
+	}
+}
+
+// 書き込み用に開いているファイルだけを数える。
+func TestWritableFiles(t *testing.T) {
+	dir := t.TempDir()
+	written, err := os.Create(filepath.Join(dir, "written"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer written.Close()
+	if err := os.WriteFile(filepath.Join(dir, "read"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read, err := os.Open(filepath.Join(dir, "read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	open := make(map[[2]uint64]bool)
+	if err := writableFiles(os.Getpid(), open); err != nil {
+		t.Fatal(err)
+	}
+	key := func(f *os.File) [2]uint64 {
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		return [2]uint64{uint64(st.Dev), st.Ino}
+	}
+	if !open[key(written)] || open[key(read)] {
+		t.Fatalf("writable files: written %v, read %v", open[key(written)], open[key(read)])
 	}
 }
