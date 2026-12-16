@@ -16,8 +16,8 @@ import (
 )
 
 func TestChatChecksAuthenticationBeforeReadingFirstMessage(t *testing.T) {
-	// The test executable is a native binary that rejects Bubblewrap flags.
-	// This gives us a failed authentication check without a running VM.
+	// テストの実行ファイルはネイティブのバイナリで、Bubblewrap のフラグを
+	// 受け付けない。これで、VM を動かさずに認証の確認を失敗させられる。
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -125,4 +125,15 @@ type recordingVM struct{ command string }
 func (v *recordingVM) Run(_ context.Context, command string) (vmproto.Result, error) {
 	v.command = command
 	return vmproto.Result{Output: "vm test output"}, nil
+}
+
+func TestReadLineLeavesLaterInputForClaude(t *testing.T) {
+	stdin := strings.NewReader("first message\nsecond pasted line\n")
+	line, err := readLine(stdin)
+	if err != nil || line != "first message\n" {
+		t.Fatalf("readLine = %q, %v", line, err)
+	}
+	if rest, _ := io.ReadAll(stdin); string(rest) != "second pasted line\n" {
+		t.Fatalf("readLine consumed later input; %q remains", rest)
+	}
 }

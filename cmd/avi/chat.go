@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -63,8 +62,7 @@ func chatCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprint(stdout, "avi> ")
-	input := bufio.NewReader(stdin)
-	prompt, err := input.ReadString('\n')
+	prompt, err := readLine(stdin)
 	if err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(stderr, "avi: read first message:", err)
 		return 1
@@ -72,9 +70,6 @@ func chatCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return 0
-	}
-	if input.Buffered() != 0 {
-		stdin = input
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -107,7 +102,7 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	}
 	defer func() { jobErr = errors.Join(jobErr, os.RemoveAll(scratch)) }()
 	archive := filepath.Join(scratch, "checkout.tar")
-	if err := gitjob.Snapshot(ctx, ".", archive, stderr); err != nil {
+	if err := gitjob.Snapshot(ctx, ".", archive, stderr, scratch); err != nil {
 		return err
 	}
 	out, err := chatOutputDir(opts.out, claude.stateRoot)
@@ -125,6 +120,10 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		return err
 	}
 	defer func() { jobErr = errors.Join(jobErr, commandsLog.Close()) }()
+	mirror, err := gitjob.NewMirror(ctx, ".", archive, runLog, scratch, out)
+	if err != nil {
+		return err
+	}
 
 	fmt.Fprintln(stdout, "Starting the work VM…")
 	bootCtx, cancelBoot := context.WithTimeout(ctx, 3*time.Minute)
@@ -133,8 +132,43 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		cancelBoot()
 		return err
 	}
-	defer func() { jobErr = errors.Join(jobErr, vm.Close()) }()
 	client := vmproto.NewClient(vm.Conn)
+	// VM の編集をパッチとして保存できなかったら、または終了時の VM の作業ファイルを
+	// すべては取得できなかったら（サブモジュールや入れ子のリポジトリの中身を含む）、
+	// VM のディスクを消さずに残す。
+	// ゲストはコマンドごとに作業ツリーをディスクへ書き出しているので、接続が
+	// 切れても、そこから編集を取り出せる。
+	keepDisk := false
+	// 終了時の成果物を取る前に、コマンドが残したプロセスをゲストに止めさせ、
+	// 作業ツリーをディスクに書き出させたか。
+	onDisk := false
+	defer func() {
+		if !keepDisk {
+			jobErr = errors.Join(jobErr, vm.Close())
+			return
+		}
+		// VM を止めると、ディスクに書き出していない編集は失われる。接続が切れて
+		// いて書き出しを頼めなかったなどの場合は、確かめられた範囲を伝える。
+		disk, err := vm.CloseKeepingDisk(out)
+		unsynced := ""
+		switch {
+		case onDisk:
+		case client.EditsOnDisk():
+			unsynced = " The VM confirmed writing its last command's edits to that disk, but not later writes by processes the commands left running, so those may be missing."
+		default:
+			unsynced = " The VM did not confirm writing its last command's edits to that disk, so they may be missing."
+		}
+		switch {
+		case disk != "" && err == nil:
+			fmt.Fprintf(stderr, "Some VM changes could not be saved. The VM disk is kept at %s, with vm-disk-base next to it keeping its base image; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
+		case disk != "":
+			// ベースイメージを GC から守れたかは分からない。その旨も伝える。
+			fmt.Fprintf(stderr, "Some VM changes could not be saved. The VM disk is kept at %s, but its base image may not be protected from garbage collection; the VM worktree is under /tmp/avi-worker-*/checkout on that disk.%s\n", disk, unsynced)
+		}
+		if err != nil {
+			jobErr = errors.Join(jobErr, fmt.Errorf("keep VM disk with unsaved changes: %w", err))
+		}
+	}()
 	err = client.Ready(bootCtx)
 	cancelBoot()
 	if err != nil {
@@ -143,22 +177,57 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	if err := client.Load(ctx, archive, opts.flake); err != nil {
 		return fmt.Errorf("load repository in VM: %w", err)
 	}
+	worktree := &liveWorktree{guest: client, mirror: mirror, scratch: scratch, out: out}
+	defer func() {
+		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		captured, notice, err := worktree.publishFinal(publishCtx)
+		if !captured {
+			// changes.patch にない版（入れ子のリポジトリの中身や、止めきれなかった
+			// プロセスがその後に変えた版）は、ディスクにしか残らない。
+			keepDisk = true
+		}
+		if notice != "" {
+			fmt.Fprintf(stderr, "Note: %s.\n", notice)
+		}
+		jobErr = errors.Join(jobErr, err)
+	}()
+	// 中断されたツールが反映すべき編集を残していても、終了時の作業ツリーの転送が
+	// 時間切れになっても、レビュー用の成果物を先に保存する。
 	defer func() {
 		patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		path, err := saveVMPatch(patchCtx, client, out)
 		if err != nil {
+			keepDisk = true
 			jobErr = errors.Join(jobErr, fmt.Errorf("save VM changes: %w", err))
 			return
 		}
 		fmt.Fprintln(stdout, "Changes:", path)
+	}()
+	// ツールを閉じた後、changes.patch と終了時の作業ファイルを取る前に、コマンドが
+	// 残したプロセスを止める。止めずにおくと、取った後の書き込みはどの成果物にも
+	// 入らず、VM を止めると失われる。
+	defer func() {
+		quiesceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		stopped, synced, err := client.Quiesce(quiesceCtx)
+		onDisk = stopped && synced
+		if err != nil {
+			// 接続が切れていれば、この後の保存も失敗して VM のディスクを残す。
+			fmt.Fprintf(runLog, "quiesce VM before saving its final changes: %v\n", err)
+			return
+		}
+		if !stopped {
+			fmt.Fprintln(stderr, "Warning: the VM could not stop processes its commands left running, so changes.patch and the final VM worktree may miss files those processes change after Avi saves them.")
+		}
 	}()
 
 	bridgeDir := filepath.Join(scratch, "mcp")
 	if err := os.Mkdir(bridgeDir, 0o700); err != nil {
 		return fmt.Errorf("create VM tool directory: %w", err)
 	}
-	closeTools, err := serveVMTools(ctx, filepath.Join(bridgeDir, "tools.sock"), client, commandsLog)
+	closeTools, err := serveVMTools(ctx, filepath.Join(bridgeDir, "tools.sock"), worktree, commandsLog)
 	if err != nil {
 		return err
 	}
@@ -166,6 +235,26 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 	claude.bridgeDir = bridgeDir
 
 	return claude.chat(ctx, prompt, stdin, stdout, stderr)
+}
+
+// readLine は、1 バイトずつ読み、複数行の貼り付けなど、最初の行より後の入力を
+// Claude Code のために端末に残す。元のファイルを渡せば、Claude の標準入力は
+// 端末のままになる。
+func readLine(r io.Reader) (string, error) {
+	var line []byte
+	var b [1]byte
+	for {
+		n, err := r.Read(b[:])
+		if n == 1 {
+			line = append(line, b[0])
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+		}
+		if err != nil {
+			return string(line), err
+		}
+	}
 }
 
 func chatOutputDir(requested, stateRoot string) (string, error) {

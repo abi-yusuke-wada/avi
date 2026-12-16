@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// httpsProxy lets the guest fetch public packages without giving it a route to
-// the host or private networks. QEMU forwards one guest port to this socket.
+// httpsProxy は、ホストやプライベートネットワークへの経路を与えずに、ゲストが
+// 公開のパッケージを取得できるようにする。QEMU は、ゲストの 1 つのポートを
+// このソケットへ転送する。
 type httpsProxy struct {
 	server *http.Server
 	cancel context.CancelFunc
@@ -97,8 +98,8 @@ func dialPublicHTTPS(ctx context.Context, local map[netip.Addr]bool, host string
 		if local[address] || !isPublicIPv4(address) {
 			continue
 		}
-		// Connect to the checked IP, so a DNS rebinding cannot change the
-		// destination between the policy check and connect.
+		// 確かめた IP アドレスへ接続する。DNS の再バインドで、ポリシーの確認と
+		// 接続の間に接続先が変わらないようにする。
 		conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(address.String(), "443"))
 		if err == nil {
 			return conn.(*net.TCPConn), nil

@@ -17,7 +17,7 @@ variable "public_subnet_cidr" {
 }
 
 variable "instance_type" {
-  description = "Avi ホストのインスタンスタイプ。Avi の QEMU は TCG で動くため KVM 対応は不要です"
+  description = "Avi ホストのインスタンスタイプ。Avi の QEMU は KVM がなくても TCG で動きます。ただし TCG は KVM より大幅に遅く、VM の起動やコマンドの実行に時間がかかります"
   type        = string
   default     = "m7i.large"
 }

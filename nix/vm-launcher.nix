@@ -44,7 +44,8 @@ in pkgs.writeShellApplication {
     ${qemu}/bin/qemu-img create -f qcow2 -F qcow2 -b ${guestDisk}/nixos.qcow2 guest.qcow2
 
     exec ${qemu}/bin/qemu-system-${target} \
-      -name avi-guest -machine ${machine},accel=tcg -cpu max -smp 2 -m 2048 \
+      -name avi-guest -machine ${machine},accel=kvm:tcg -cpu max -smp 2 -m 2048 \
+      -trace enable=kvm_init_vcpu \
       -nodefaults -no-reboot -display none -monitor none -serial stdio \
       -kernel ${guestSystem}/kernel -initrd ${guestSystem}/initrd \
       -append "$(cat ${guestSystem}/kernel-params) init=${guestSystem}/init console=${console}" \

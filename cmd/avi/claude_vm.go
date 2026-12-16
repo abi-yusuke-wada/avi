@@ -63,8 +63,9 @@ func newClaudeSession(ctx context.Context, auth string) (*claudeSession, error) 
 	}, nil
 }
 
-// elfRuntime lists the executable's loader and shared objects so the host
-// sandbox can expose just these files, including for Nix-built Bubblewrap.
+// elfRuntime は、実行ファイルのローダーと共有オブジェクトを列挙する。ホストの
+// サンドボックスが、Nix でビルドした Bubblewrap の場合も含め、これらのファイル
+// だけを見せられるようにする。
 func elfRuntime(ctx context.Context, path string) ([]string, error) {
 	binary, err := elf.Open(path)
 	if err != nil {
@@ -91,7 +92,7 @@ func elfRuntime(ctx context.Context, path string) ([]string, error) {
 		}
 		return sharedLibraryPaths(loader, string(output)), nil
 	}
-	return nil, nil // A statically linked executable needs no runtime files.
+	return nil, nil // 静的リンクの実行ファイルは実行時のファイルを必要としない
 }
 
 func sharedLibraryPaths(loader, output string) []string {
@@ -101,7 +102,7 @@ func sharedLibraryPaths(loader, output string) []string {
 		if _, target, ok := strings.Cut(line, "=>"); ok {
 			line = target
 		}
-		// Loader output ends with an address in parentheses.
+		// ローダーの出力は、括弧で囲んだアドレスで終わる。
 		path := strings.TrimSpace(line)
 		if address := strings.LastIndex(path, " ("); address >= 0 {
 			path = path[:address]
@@ -115,8 +116,8 @@ func sharedLibraryPaths(loader, output string) []string {
 }
 
 func (c *claudeSession) command(ctx context.Context, args ...string) *exec.Cmd {
-	// Claude keeps its own native authentication on the host. Its mount
-	// namespace exposes only the CLI, a dedicated profile and the VM tools.
+	// Claude は、自身のネイティブの認証をホストで保持する。そのマウント名前空間に
+	// 見せるのは、CLI、専用のプロファイル、VM のツールだけ。
 	sandbox := []string{
 		"--unshare-all", "--share-net", "--die-with-parent",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -143,8 +144,12 @@ func (c *claudeSession) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, c.bwrap, append(sandbox, args...)...)
 	cmd.Env = []string{
 		"HOME=/avi-home", "CLAUDE_CONFIG_DIR=/avi-home/config", "PATH=/avi-bin", "SHELL=/bin/false",
-		"LANG=C.UTF-8", "TERM=" + os.Getenv("TERM"), "COLORTERM=" + os.Getenv("COLORTERM"),
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1",
+		"LANG=C.UTF-8", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1",
+	}
+	for _, name := range []string{"TERM", "COLORTERM"} {
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
 	}
 	if c.auth == "api-key" {
 		cmd.Env = append(cmd.Env, "ANTHROPIC_API_KEY="+os.Getenv("ANTHROPIC_API_KEY"))
@@ -157,8 +162,8 @@ func (c *claudeSession) authenticate(ctx context.Context, stdin io.Reader, stdou
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) == "" {
 			return errors.New("ANTHROPIC_API_KEY is required with --auth api-key")
 		}
-		// The official interactive CLI approves a new API key before using it.
-		// This mode has a separate profile so subscription login cannot be used.
+		// 公式の対話型 CLI は、新しい API キーを使う前に承認する。このモードは
+		// 別のプロファイルを使うので、サブスクリプションのログインは使えない。
 		return nil
 	}
 	loggedIn, err := c.subscriptionStatus(ctx, stderr)
@@ -201,10 +206,14 @@ func (c *claudeSession) subscriptionStatus(ctx context.Context, stderr io.Writer
 func (c *claudeSession) chat(ctx context.Context, prompt string, stdin io.Reader, stdout, stderr io.Writer) error {
 	const config = `{"mcpServers":{"avi":{"type":"stdio","command":"/avi-bin/avi","args":["vm-mcp","/avi-bridge/tools.sock"],"alwaysLoad":true}}}`
 	const settings = `{"disableClaudeAiConnectors":true,"disableAllHooks":true,"permissions":{"deny":["Bash"]}}`
-	const instructions = "The repository and its tools are in the Avi VM. Use mcp__avi__run for all repository reads, edits, Nix package additions, and tests. Start by checking for repository instructions such as CLAUDE.md and AGENTS.md. Avi saves a patch when the session ends."
+	const instructions = "The repository and its tools are in the Avi VM. Use mcp__avi__run for repository reads, edits, and Nix package additions. Start by checking for repository instructions such as CLAUDE.md and AGENTS.md. " +
+		"Avi reflects changes in the user's working tree after each command and saves a patch when the session ends. The user may edit the host files while you work. " +
+		"Before reporting a task with edits complete, call mcp__avi__verify with the relevant test command to check the combined working tree. If there is no applicable test, pass an empty command to check for conflicts. " +
+		"If Avi reports a file conflict, give the user the host review artifact path returned by Avi so they can open the diff. If the comparison changes, show the new artifact and ask again. For conflicts and verification failures, wait for the user's instructions before making more edits. " +
+		"Use mcp__avi__resolve for each reported conflicting path only when the user expressly chooses the host or VM version. Pass the review filename from the comparison the user approved. If their choice is unclear, ask. Keeping the host version leaves the active VM unchanged."
 	cmd := c.command(ctx,
 		"--restricted", "--tools", "", "--strict-mcp-config", "--mcp-config", config,
-		"--settings", settings, "--allowedTools", "mcp__avi__run",
+		"--settings", settings, "--allowedTools", "mcp__avi__run", "mcp__avi__verify",
 		"--append-system-prompt", instructions, "--", prompt,
 	)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
