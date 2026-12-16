@@ -20,10 +20,12 @@ type liveGuest interface {
 	Run(context.Context, string) (vmproto.Result, error)
 	Snapshot(context.Context, io.WriteCloser) error
 	Verify(context.Context, string, string) (vmproto.Result, error)
+	Import(context.Context, string) (vmproto.ImportResult, error)
 }
 
-// VM のツールの中継は、要求を順に処理する。完了したコマンドは、失敗した
-// ものも含め、Claude が結果を受け取る前にファイルの変更を手元へ反映する。
+// VM のツールの中継は、要求を順に処理する。コマンドの前に、手元だけで変えた
+// ファイルを VM に取り込む。完了したコマンドは、失敗したものも含め、Claude が
+// 結果を受け取る前にファイルの変更を手元へ反映する。
 type liveWorktree struct {
 	guest    liveGuest
 	mirror   *gitjob.Mirror
@@ -44,13 +46,72 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 		// 保留したパスは、コマンドの後の反映でも伝える。
 		before = notice
 	}
+	imported := w.importHost(ctx)
 	result, err := w.guest.Run(ctx, command)
 	// 持ち時間をすべて使い切ったコマンドも、編集をしているかもしれない。
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	held, notice, publishErr := w.publish(publishCtx)
-	result.Output += held + before + notice
+	result.Output += imported + held + before + notice
 	return result, errors.Join(err, publishErr)
+}
+
+// importHost は、最後に手元と VM で一致した版から手元だけで変えたパスを、
+// コマンドの前に VM に取り込む。取り込んだ差分は成果物の host-imports.patch に
+// 追記する。取り込んだパスと、VM 側も変えていたために取り込まなかったパスを
+// 伝える文を返す。取り込めなくても、コマンドは実行する。
+func (w *liveWorktree) importHost(ctx context.Context) string {
+	imp, err := w.mirror.PrepareImport(ctx, w.scratch)
+	if err != nil {
+		return fmt.Sprintf("\nAvi could not check the host worktree for changes to import into the VM before this command: %v\n", err)
+	}
+	if imp == nil {
+		return ""
+	}
+	defer imp.Close()
+	result, err := w.guest.Import(ctx, imp.Archive)
+	if err != nil {
+		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command: %v\n", err)
+	}
+	w.mirror.FinishImport(imp, result.Refused)
+	note := importNote(imp.Changes, result.Refused)
+	if len(result.Patch) != 0 {
+		if err := appendArtifact(filepath.Join(w.out, "host-imports.patch"), result.Patch); err != nil {
+			note += fmt.Sprintf("\nAvi could not record the imported host changes in host-imports.patch: %v\n", err)
+		}
+	}
+	return note
+}
+
+// importNote は、コマンドの前に VM に取り込んだ手元の変更を伝える文を返す。
+func importNote(changes []gitjob.HostChange, refused []string) string {
+	skip := make(map[string]bool, len(refused))
+	for _, name := range refused {
+		skip[name] = true
+	}
+	var imported []string
+	for _, c := range changes {
+		if !skip[c.Path] {
+			imported = append(imported, fmt.Sprintf("%q (%s)", c.Path, c.Change))
+		}
+	}
+	var note string
+	if len(imported) != 0 {
+		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM and committed them in the VM repository: %s. Read these files again before editing them.\n", shortList(imported))
+	}
+	if len(refused) != 0 {
+		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM version changed too. Avi reports a conflict after the command if the versions still differ.\n", shortList(quoted(refused)))
+	}
+	return note
+}
+
+func appendArtifact(name string, data []byte) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
@@ -164,6 +225,9 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{Output: review + noticeNote(applied)}, errors.Join(resolveErr, reviewErr)
 	}
 	message := fmt.Sprintf("Resolved %q.", path)
+	if keepHost {
+		message += " Avi imports the host version into the VM before the next command."
+	}
 	// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
 	for _, n := range []string{notice, applied} {
 		if n != "" {
@@ -203,12 +267,17 @@ func omittedNote(omitted []string) string {
 	if len(omitted) == 0 {
 		return ""
 	}
+	return fmt.Sprintf("\nThe verification checkout omits %s: the host worktree has a submodule or nested repository there, so the tests did not see those files.\n", shortList(quoted(omitted)))
+}
+
+// shortList は、最初の 10 項目をつなぎ、残りは数だけを示す。
+func shortList(items []string) string {
 	const shown = 10
-	list := quotedList(omitted[:min(len(omitted), shown)])
-	if len(omitted) > shown {
-		list += fmt.Sprintf(" and %d more", len(omitted)-shown)
+	list := strings.Join(items[:min(len(items), shown)], ", ")
+	if len(items) > shown {
+		list += fmt.Sprintf(" and %d more", len(items)-shown)
 	}
-	return fmt.Sprintf("\nThe verification checkout omits %s: the host worktree has a submodule or nested repository there, so the tests did not see those files.\n", list)
+	return list
 }
 
 // heldNote は、VM がサブモジュールや入れ子のリポジトリとして保留したパスを
@@ -222,11 +291,15 @@ func heldNote(archive string) string {
 }
 
 func quotedList(names []string) string {
-	quoted := make([]string, len(names))
+	return strings.Join(quoted(names), ", ")
+}
+
+func quoted(names []string) []string {
+	out := make([]string, len(names))
 	for i, name := range names {
-		quoted[i] = strconv.Quote(name)
+		out[i] = strconv.Quote(name)
 	}
-	return strings.Join(quoted, ", ")
+	return out
 }
 
 // publishFinal は、終了時に VM の作業ファイルを手元へ反映する。反映しきれなかった

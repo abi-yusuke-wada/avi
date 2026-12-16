@@ -92,6 +92,30 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
 }
 
+// ImportResult は、手元の変更を VM に取り込んだ結果。
+type ImportResult struct {
+	// Refused は、VM 側も変えていたなどの理由で書き込まなかったパス。
+	Refused []string
+	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
+	Patch []byte
+}
+
+// Import は、gitjob の PrepareImport が作ったアーカイブを、ゲストの作業ツリーに
+// 書き込ませる。ゲストは、取り込んだ版を終了時のパッチの基準に足す。
+func (c *Client) Import(ctx context.Context, archivePath string) (ImportResult, error) {
+	file, size, err := openArchive(archivePath)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defer file.Close()
+	var patch bytes.Buffer
+	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &patch, maxPatch, nil)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	return ImportResult{Refused: response.Refused, Patch: patch.Bytes()}, nil
+}
+
 // Quiesce は、ゲストに、コマンドが残したプロセスを止めさせてから、作業ツリーを
 // ディスクに書き出させる。終了時の成果物を取る前に呼び、この後はゲストで
 // コマンドを動かさないこと。stopped は、プロセスを止めきれたか。synced は、

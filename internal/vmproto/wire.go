@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	protocolVersion = 5
+	protocolVersion = 6
 	maxHeader       = 256 << 10
 	maxCommand      = 32 << 10
 	maxOutput       = 256 << 10
@@ -34,6 +34,9 @@ type frame struct {
 	// Running は、quiesce の応答で、コマンドが残したプロセスを止めきれなかった
 	// ことを表す。
 	Running bool `json:"running,omitempty"`
+	// Refused は、import の応答で、VM 側も変えていたなどの理由で書き込まなかった
+	// パス。
+	Refused []string `json:"refused,omitempty"`
 }
 
 func readFrame(r io.Reader) (frame, error) {

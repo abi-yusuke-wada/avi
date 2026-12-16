@@ -1407,3 +1407,73 @@ func TestSnapshotReleasesBrokenConnectionWithoutWaitingForSave(t *testing.T) {
 		t.Fatalf("operation after the broken snapshot: %v", err)
 	}
 }
+
+// ホストが送った手元の変更を、ゲストは作業ツリーに書き込み、次のコマンドから
+// 見えるようにする。取り込んだ差分は終了時のパッチに入れず、VM のコマンドの
+// 変更だけを入れる。
+func TestImportHostChangesBeforeCommand(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	for name, content := range map[string]string{"code.txt": "base\n", "other.txt": "base\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, repo, snapshot, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serveGuest(ctx, guest, io.Discard, nil) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("host edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || imp == nil {
+		t.Fatalf("prepare import: %v, %v", imp, err)
+	}
+	defer imp.Close()
+	result, err := client.Import(ctx, imp.Archive)
+	if err != nil || len(result.Refused) != 0 || !strings.Contains(string(result.Patch), "+host edit\n") {
+		t.Fatalf("import: refused %q, patch %q, %v", result.Refused, result.Patch, err)
+	}
+	run, err := client.Run(ctx, "cat code.txt && echo VM edit > other.txt")
+	if err != nil || run.ExitCode != 0 || run.Output != "host edit\n" {
+		t.Fatalf("command after import: %#v, %v", run, err)
+	}
+	var patch bytes.Buffer
+	if err := client.Patch(ctx, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(patch.String(), "code.txt") || !strings.Contains(patch.String(), "+VM edit\n") {
+		t.Fatalf("patch after import:\n%s", patch.String())
+	}
+}

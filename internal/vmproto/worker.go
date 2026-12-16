@@ -170,7 +170,7 @@ func serveGuest(ctx context.Context, port io.ReadWriteCloser, log io.Writer, sto
 				}
 				continue
 			}
-		} else if request.Operation == "load" {
+		} else if request.Operation == "load" || request.Operation == "import" {
 			archive, err = receiveArchive(port, g.root, request.Size)
 			if err != nil {
 				return err
@@ -230,6 +230,13 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	switch request.Operation {
 	case "load":
 		err = g.load(ctx, archive, request.Flake)
+	case "import":
+		var result gitjob.ImportResult
+		if result, err = g.importHost(ctx, archive); err == nil {
+			response.Refused = result.Refused
+			response.Size = int64(len(result.Patch))
+			body = bytes.NewReader(result.Patch)
+		}
 	case "run", "verify":
 		var output []byte
 		if request.Operation == "verify" {
@@ -308,6 +315,31 @@ func (g *guest) load(ctx context.Context, archive, flake string) error {
 	g.baseline = baseline
 	g.flake = flake
 	return nil
+}
+
+// importHost は、ホストが送った手元の変更を作業ツリーに書き込み、終了時の
+// パッチの基準を、取り込んだ版を含むコミットに進める。
+func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportResult, error) {
+	if g.baseline == "" {
+		return gitjob.ImportResult{}, errors.New("load a repository snapshot before importing host changes")
+	}
+	result, err := gitjob.ImportHostChanges(ctx, g.checkout, g.baseline, archive, g.log)
+	g.baseline = result.Baseline
+	// 受領済みの一覧がまだなければ、スナップショットは基準のコミットから一覧を
+	// 作る。新しい基準には書き込んだパスが入っている。一覧があれば、無視対象でも
+	// 次のスナップショットに入るよう、書き込んだパスを足す。
+	if g.published != nil {
+		known := make(map[string]bool, len(g.published))
+		for _, name := range g.published {
+			known[name] = true
+		}
+		for _, name := range result.Imported {
+			if !known[name] {
+				g.published = append(g.published, name)
+			}
+		}
+	}
+	return result, err
 }
 
 func (g *guest) verify(ctx context.Context, archive, command string) (output []byte, code int, err error) {
