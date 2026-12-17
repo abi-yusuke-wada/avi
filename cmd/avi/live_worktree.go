@@ -147,7 +147,7 @@ func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string
 		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM changed these paths too, has them in a submodule or nested repository, or a process still has them open for writing. Avi reports a conflict after the command if both sides changed a file.\n", shortList(refused))
 	}
 	if len(staged) != 0 {
-		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s because the VM repository has staged changes to these paths. Commit or unstage those changes, and Avi imports the host versions before the next command.\n", shortList(staged))
+		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s because the VM repository has staged changes to these paths. Committing or unstaging those changes clears only this reason: Avi imports a host version before a later command if the VM file still matches the version Avi last synced, and reports a conflict after the command if the VM file differs.\n", shortList(staged))
 	}
 	return note
 }

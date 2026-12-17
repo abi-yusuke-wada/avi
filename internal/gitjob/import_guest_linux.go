@@ -11,6 +11,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -158,6 +160,14 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	for i, in := range beforeInputs {
 		beforeRecords = append(beforeRecords, importRecord{gitMode(beforeVersions[i].kind, beforeVersions[i].executable), objects[i], in.path})
 	}
+	// .gitattributes を書き換えると、VM で触っていないファイルの git add の結果も
+	// 変わりうる。書き込む前の作業ツリーを今の属性で記録しておき、後で比べる。
+	var worktreeBefore string
+	if changesAttributes(items, result.Refused) {
+		if worktreeBefore, err = worktreeTree(ctx, checkout, filepath.Join(work, "worktree-index"), baseline, log); err != nil {
+			return result, fmt.Errorf("record the VM worktree before import: %w", err)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -185,7 +195,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		// 書き込んだ後の .gitattributes で記録し、HEAD とインデックスに入れる。
 		// 記録できなければ、取り込みもやめる。取り込んだのに記録していない版は、
 		// エージェントの git checkout などで戻ってしまう。
-		next, applyErr = recordImport(ctx, checkout, work, baseline, items, result.Refused, beforeRecords, opts.PatchLimit, &result, log)
+		next, applyErr = recordImport(ctx, checkout, work, baseline, worktreeBefore, items, result.Refused, beforeRecords, opts.PatchLimit, &result, log)
 	}
 	if applyErr != nil {
 		result.Patch, result.PatchOmitted = nil, false
@@ -210,8 +220,9 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 
 // recordImport は、書き込んだ版をオブジェクトにし、取り込みの差分を result に
 // 入れ、終了時のパッチの基準を進めたコミットを返す。書き込んだ版も HEAD と
-// インデックスに記録する。
-func recordImport(ctx context.Context, checkout, work, baseline string, items []importItem, refused []bool, beforeRecords []importRecord, patchLimit int, result *ImportResult, log io.Writer) (string, error) {
+// インデックスに記録する。worktreeBefore は、.gitattributes を書き換えたときの、
+// 書き込む前の作業ツリーの木。
+func recordImport(ctx context.Context, checkout, work, baseline, worktreeBefore string, items []importItem, refused []bool, beforeRecords []importRecord, patchLimit int, result *ImportResult, log io.Writer) (string, error) {
 	var inputs []hashInput
 	for i, item := range items {
 		if !refused[i] && item.kind != 0 {
@@ -257,7 +268,15 @@ func recordImport(ctx context.Context, checkout, work, baseline string, items []
 	} else {
 		result.Patch = patch.buf.Bytes()
 	}
-	next, err := commitWith(ctx, checkout, index, baseline, records, log)
+	baselineRecords := records
+	if worktreeBefore != "" {
+		renormalized, err := renormalizedRecords(ctx, checkout, filepath.Join(work, "worktree-index"), baseline, worktreeBefore, items, refused, log)
+		if err != nil {
+			return "", fmt.Errorf("apply imported Git attributes to the VM baseline: %w", err)
+		}
+		baselineRecords = append(slices.Clip(records), renormalized...)
+	}
+	next, err := commitWith(ctx, checkout, index, baseline, baselineRecords, log)
 	if err != nil {
 		return "", fmt.Errorf("advance VM baseline: %w", err)
 	}
@@ -265,6 +284,80 @@ func recordImport(ctx context.Context, checkout, work, baseline string, items []
 		return "", err
 	}
 	return next, nil
+}
+
+// changesAttributes は、取り込む項目に .gitattributes があるかを返す。
+func changesAttributes(items []importItem, refused []bool) bool {
+	for i, item := range items {
+		if !refused[i] && path.Base(item.name) == ".gitattributes" {
+			return true
+		}
+	}
+	return false
+}
+
+// worktreeTree は、終了時のパッチと同じく、baseline に今の作業ツリーを git add
+// した木を返す。
+func worktreeTree(ctx context.Context, checkout, index, baseline string, log io.Writer) (string, error) {
+	env := []string{"GIT_INDEX_FILE=" + index}
+	os.Remove(index)
+	if err := runGit(ctx, checkout, env, log, log, "read-tree", baseline); err != nil {
+		return "", err
+	}
+	if err := runGit(ctx, checkout, env, log, log, "add", "--all", "--", "."); err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	if err := runGit(ctx, checkout, env, &out, log, "write-tree"); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// renormalizedRecords は、取り込んだ .gitattributes のために git add の結果だけが
+// 変わった、VM で触っていないファイルの新しい版を返す。終了時のパッチの基準に
+// 足し、ホストの属性の変更を VM の変更として扱わない。VM で編集したファイルは
+// 基準の版のまま残し、VM の編集をパッチから消さない。
+func renormalizedRecords(ctx context.Context, checkout, index, baseline, before string, items []importItem, refused []bool, log io.Writer) ([]importRecord, error) {
+	after, err := worktreeTree(ctx, checkout, index, baseline, log)
+	if err != nil {
+		return nil, err
+	}
+	// 書き込む前に、基準の版と git add の結果が違ったものは、VM で編集した。
+	var out bytes.Buffer
+	if err := runGit(ctx, checkout, nil, &out, log, "diff-tree", "-r", "-z", "--no-renames", "--name-only", baseline+"^{tree}", before); err != nil {
+		return nil, err
+	}
+	skip := make(map[string]bool)
+	for _, name := range strings.Split(out.String(), "\x00") {
+		skip[name] = true
+	}
+	for i, item := range items {
+		if !refused[i] {
+			skip[item.name] = true
+		}
+	}
+	out.Reset()
+	if err := runGit(ctx, checkout, nil, &out, log, "diff-tree", "-r", "-z", "--no-renames", before, after); err != nil {
+		return nil, err
+	}
+	// 出力は、「:元のモード 新しいモード 元の ID 新しい ID 状態」とパスの組を NUL で
+	// 区切って並べたもの。
+	var records []importRecord
+	fields := strings.Split(out.String(), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		meta := strings.Fields(strings.TrimPrefix(fields[i], ":"))
+		name := fields[i+1]
+		if len(meta) != 5 || meta[4] != "M" || skip[name] || meta[0] != meta[1] || meta[1] == "160000" {
+			continue
+		}
+		mode, err := strconv.ParseUint(meta[1], 8, 32)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, importRecord{uint32(mode), meta[3], name})
+	}
+	return records, nil
 }
 
 // limitedBuffer は、limit バイトまでを持つ。超えたら持っていた分も捨て、残りを
@@ -905,7 +998,8 @@ func protectImport(ctx context.Context, checkout, baseline string, records []imp
 		if commit != "" {
 			if undo := runGit(context.WithoutCancel(ctx), checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
 				"update-ref", "-m", "Avi: undo import commit", "HEAD", head, commit); undo != nil {
-				err = errors.Join(err, fmt.Errorf("restore the VM HEAD: %w", undo))
+				// HEAD とインデックスが食い違ったまま残る。
+				err = errors.Join(err, fmt.Errorf("%w: restore the VM HEAD: %v", ErrImportNotRestored, undo))
 			}
 		}
 		return err

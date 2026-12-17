@@ -384,7 +384,13 @@ func TestImportHostChangesUsesImportedAttributes(t *testing.T) {
 	baseline := f.vmGit("rev-parse", "HEAD")
 	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt text eol=lf\n")
 	writeMirrorFile(t, f.repo, "f.txt", "host\r\n")
-	f.importHost(&baseline, ImportOptions{})
+	if _, refused := f.importHost(&baseline, ImportOptions{}); len(refused) != 0 {
+		t.Fatalf("refused %q", refused)
+	}
+	checkMirrorFile(t, f.vm, "f.txt", "host\r\n")
+	if got := f.vmGit("cat-file", "-p", "HEAD:f.txt"); got != "host" {
+		t.Fatalf("HEAD has %q", got)
+	}
 	var diff strings.Builder
 	if err := Diff(f.ctx, f.vm, "", baseline, &diff, io.Discard); err != nil {
 		t.Fatal(err)
@@ -394,6 +400,30 @@ func TestImportHostChangesUsesImportedAttributes(t *testing.T) {
 	}
 	if status := f.vmGit("status", "--porcelain"); status != "" {
 		t.Fatalf("VM git status: %q", status)
+	}
+}
+
+// 取り込んだ .gitattributes で git add の結果だけが変わる、VM で触っていない
+// ファイルは、終了時のパッチに入れない。VM で編集したファイルは入れる。
+func TestImportHostChangesRenormalizesUntouchedFiles(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt -text\n")
+	writeMirrorFile(t, f.repo, "untouched.txt", "one\r\ntwo\r\n")
+	writeMirrorFile(t, f.repo, "edited.txt", "one\r\ntwo\r\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.vm, "edited.txt", "one\r\nVM\r\n")
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt text eol=lf\n")
+	if _, refused := f.importHost(&baseline, ImportOptions{}); len(refused) != 0 {
+		t.Fatalf("refused %q", refused)
+	}
+	checkMirrorFile(t, f.vm, "untouched.txt", "one\r\ntwo\r\n")
+	var diff strings.Builder
+	if err := Diff(f.ctx, f.vm, "", baseline, &diff, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(diff.String(), "untouched.txt") || strings.Contains(diff.String(), ".gitattributes") || !strings.Contains(diff.String(), "b/edited.txt") || !strings.Contains(diff.String(), "+VM") {
+		t.Fatalf("VM patch after importing new attributes:\n%s", diff.String())
 	}
 }
 
@@ -566,11 +596,24 @@ func TestImportsHostVersion(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "tracked", "base\n")
 	writeMirrorFile(t, f.repo, ".gitignore", "*.log\n")
+	writeMirrorFile(t, f.repo, "kept.log", "base\n")
+	f.git("add", "-f", "kept.log")
 	f.start()
-	for name, want := range map[string]bool{"tracked": true, "new.txt": true, "local.log": false, "secrets/token": false} {
-		got, err := f.mirror.ImportsHostVersion(f.ctx, name)
-		if err != nil || got != want {
-			t.Errorf("ImportsHostVersion(%q) = %v, %v", name, got, err)
+	writeMirrorFile(t, f.repo, "local.log", "local\n")
+	writeMirrorFile(t, f.repo, "new.txt", "new\n")
+	check := func(want map[string]bool) {
+		t.Helper()
+		for name, want := range want {
+			got, err := f.mirror.ImportsHostVersion(f.ctx, name)
+			if err != nil || got != want {
+				t.Errorf("ImportsHostVersion(%q) = %v, %v", name, got, err)
+			}
 		}
 	}
+	// 共有していない無視対象のファイルは送らない。手元にも基準にもないパスもない。
+	check(map[string]bool{"tracked": true, "new.txt": true, "kept.log": true, "local.log": false, "absent.txt": false, "secrets/token": false})
+	// 追跡していた無視対象のファイルを git rm したら、削除を送る。
+	f.git("rm", "--quiet", "--force", "kept.log")
+	delete(f.mirror.published, "kept.log")
+	check(map[string]bool{"kept.log": true})
 }

@@ -1718,3 +1718,48 @@ func TestResumeTargets(t *testing.T) {
 		t.Fatalf("resume %v", got)
 	}
 }
+
+// 取り込みの応答を待つ間に取り消すと、ゲストのエラー応答と一緒に取り消しを
+// 返す。接続はそのまま使える。
+func TestImportReportsCancellation(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "import.tar")
+	if err := os.WriteFile(archive, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	received := make(chan struct{})
+	go func() {
+		defer guest.Close()
+		_ = writeFrame(guest, frame{Operation: "ready", Version: protocolVersion}, nil)
+		request, err := readFrame(guest)
+		if err != nil {
+			return
+		}
+		if _, err := readChunks(guest, io.Discard, request.Size); err != nil {
+			return
+		}
+		close(received)
+		if cancel, err := readFrame(guest); err != nil || cancel.Operation != "cancel" {
+			return
+		}
+		_ = writeFrame(guest, frame{Operation: "import", Error: "context canceled; the VM versions were restored"}, nil)
+		if _, err := readFrame(guest); err == nil {
+			_ = writeFrame(guest, frame{Operation: "run"}, nil)
+		}
+	}()
+	client := NewClient(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	importCtx, stop := context.WithCancel(ctx)
+	go func() {
+		<-received
+		stop()
+	}()
+	if _, err := client.Import(importCtx, archive, 1); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("import: %v", err)
+	}
+	if _, err := client.Run(ctx, "true"); err != nil {
+		t.Fatalf("command after the canceled import: %v", err)
+	}
+}

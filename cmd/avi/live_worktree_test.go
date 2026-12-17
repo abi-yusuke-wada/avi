@@ -778,7 +778,7 @@ func TestImportNoteSeparatesStagedPaths(t *testing.T) {
 	changes := []gitjob.HostChange{{Path: "a", Change: "edited"}, {Path: "b", Change: "edited"}, {Path: "c", Change: "added"}}
 	note := importNote(changes, vmproto.ImportResult{Refused: []bool{false, true, true}, Staged: []bool{false, false, true}})
 	staged := strings.Index(note, "staged changes")
-	if staged < 0 || !strings.Contains(note[staged-60:], `"c"`) || !strings.Contains(note, `to "b": the VM changed`) || !strings.Contains(note, `"a" (edited)`) {
+	if staged < 0 || !strings.Contains(note[staged-60:], `"c"`) || !strings.Contains(note, `to "b": the VM changed`) || !strings.Contains(note, `"a" (edited)`) || !strings.Contains(note[staged:], "reports a conflict") {
 		t.Fatalf("note: %s", note)
 	}
 }

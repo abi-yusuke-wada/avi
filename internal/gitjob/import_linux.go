@@ -180,6 +180,21 @@ func (m *Mirror) ImportsHostVersion(ctx context.Context, name string) (bool, err
 	if m.published[name] {
 		return true, nil
 	}
+	root, err := os.Open(m.root)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	exists, err := hostEntryExists(root, name)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		// PrepareImport と同じく、記録した版のあるパスが手元になければ、削除を
+		// 取り込む。
+		_, recorded := m.base[name]
+		return recorded, nil
+	}
 	// 手元の作業ツリーのスナップショットは、共有していない無視対象のファイルを
 	// 含めない。
 	ignored, err := m.ignored(ctx, name)
