@@ -35,6 +35,9 @@ type liveWorktree struct {
 	// unsavedImports は、host-imports.patch に書けなかった取り込みの差分。次の
 	// 取り込みと終了時に書き直す。
 	unsavedImports []byte
+	// keepDisk は、取り込みに失敗した VM が書き換えた版を元に戻せず、VM の
+	// ディスクにだけ残したことを表す。終了時に VM のディスクを残す。
+	keepDisk bool
 }
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
@@ -74,7 +77,12 @@ func (w *liveWorktree) importHost(ctx context.Context) string {
 	defer imp.Close()
 	result, err := w.guest.Import(ctx, imp.Archive, len(imp.Changes))
 	if err != nil {
-		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command, and tries again before the next command: %v\n", err) + w.saveImports()
+		note := fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command, and tries again before the next command: %v\n", err)
+		if errors.Is(err, vmproto.ErrImportNotRestored) {
+			w.keepDisk = true
+			note += "The VM versions that Avi could not restore remain only on the VM disk, which Avi keeps when the session ends.\n"
+		}
+		return note + w.saveImports()
 	}
 	w.mirror.FinishImport(imp, result.Refused)
 	w.unsavedImports = append(w.unsavedImports, result.Patch...)
@@ -120,11 +128,14 @@ func (w *liveWorktree) flushImports() error {
 // importNote は、コマンドの前に VM に取り込んだ手元の変更を伝える文を返す。
 // Claude が読み直せるよう、取り込んだパスは省略しない。
 func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string {
-	var imported, refused []string
+	var imported, refused, staged []string
 	for i, c := range changes {
-		if i < len(result.Refused) && result.Refused[i] {
+		switch {
+		case i < len(result.Staged) && result.Staged[i]:
+			staged = append(staged, strconv.Quote(c.Path))
+		case i < len(result.Refused) && result.Refused[i]:
 			refused = append(refused, strconv.Quote(c.Path))
-		} else {
+		default:
 			imported = append(imported, fmt.Sprintf("%q (%s)", c.Path, c.Change))
 		}
 	}
@@ -134,6 +145,9 @@ func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string
 	}
 	if len(refused) != 0 {
 		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM changed these paths too, has them in a submodule or nested repository, or a process still has them open for writing. Avi reports a conflict after the command if both sides changed a file.\n", shortList(refused))
+	}
+	if len(staged) != 0 {
+		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s because the VM repository has staged changes to these paths. Commit or unstage those changes, and Avi imports the host versions before the next command.\n", shortList(staged))
 	}
 	return note
 }
@@ -251,11 +265,15 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 	message := fmt.Sprintf("Resolved %q.", path)
 	// 手元の版を選んだときの notice は、VM が入れ子のリポジトリなどに持っていて、
 	// VM の版をそのまま残すことを表す。
-	switch {
-	case keepHost && !w.mirror.Shared(path):
-		message += " The VM keeps its version: the session excludes this path from sync."
-	case keepHost && notice == "":
-		message += " Avi imports the host version into the VM before the next command."
+	if keepHost && notice == "" {
+		imports, err := w.mirror.ImportsHostVersion(ctx, path)
+		switch {
+		case err != nil:
+		case imports:
+			message += " Avi imports the host version into the VM before the next command."
+		default:
+			message += " The VM keeps its version: Avi does not sync the host version of this path, because the session excludes it or Git ignores it on the host."
+		}
 	}
 	// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
 	for _, n := range []string{notice, applied} {

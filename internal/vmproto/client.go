@@ -97,16 +97,24 @@ type ImportResult struct {
 	// Refused は、アーカイブの項目と同じ順で、VM 側も変えていたなどの理由で
 	// 書き込まなかった項目を示す。
 	Refused []bool
+	// Staged は、Refused のうち、VM でステージした変更があるために書き込まな
+	// かった項目を示す。
+	Staged []bool
 	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
 	Patch []byte
 	// PatchOmitted は、差分が大きすぎて受け取らなかったことを表す。
 	PatchOmitted bool
 }
 
+// ErrImportNotRestored は、取り込みに失敗した後、ゲストが書き換えた VM の版を
+// 元に戻せなかったことを表す。戻せなかった版は VM のディスクにだけ残る。
+var ErrImportNotRestored = errors.New("the VM could not restore the files it changed during the import")
+
 // Import は、gitjob の PrepareImport が作ったアーカイブを、ゲストの作業ツリーに
 // 書き込ませる。entries はアーカイブの項目の数。ゲストは、取り込んだ版を終了時の
 // パッチの基準に足す。応答の本文は、項目ごとに 1 ビットで書き込まなかったかを
-// 示す列と、その後の差分。アーカイブは検証と同じくチャンクで送るので、ctx が
+// 示す列、同じ形でステージした変更のために書き込まなかったかを示す列、その後の
+// 差分。アーカイブは検証と同じくチャンクで送るので、ctx が
 // 終わったら転送や取り込みを中断し、ゲストが取り込みを終えるか元に戻すのを
 // 猶予の間だけ待つ。
 func (c *Client) Import(ctx context.Context, archivePath string, entries int) (ImportResult, error) {
@@ -120,17 +128,24 @@ func (c *Client) Import(ctx context.Context, archivePath string, entries int) (I
 	defer file.Close()
 	refusedSize := (entries + 7) / 8
 	var body bytes.Buffer
-	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &body, int64(refusedSize)+maxPatch, nil)
+	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &body, 2*int64(refusedSize)+maxPatch, nil)
 	if err != nil {
+		if response.Unrestored {
+			err = errors.Join(ErrImportNotRestored, err)
+		}
 		return ImportResult{}, err
 	}
 	data := body.Bytes()
-	if len(data) < refusedSize {
-		return ImportResult{}, fmt.Errorf("guest import response has %d bytes, fewer than the %d-byte list of refused entries", len(data), refusedSize)
+	if len(data) < 2*refusedSize {
+		return ImportResult{}, fmt.Errorf("guest import response has %d bytes, fewer than the %d-byte lists of refused entries", len(data), 2*refusedSize)
 	}
-	result := ImportResult{Refused: decodeRefused(data[:refusedSize], entries), PatchOmitted: response.PatchOmitted}
-	if len(data) > refusedSize {
-		result.Patch = data[refusedSize:]
+	result := ImportResult{
+		Refused:      decodeRefused(data[:refusedSize], entries),
+		Staged:       decodeRefused(data[refusedSize:2*refusedSize], entries),
+		PatchOmitted: response.PatchOmitted,
+	}
+	if len(data) > 2*refusedSize {
+		result.Patch = data[2*refusedSize:]
 	}
 	return result, nil
 }

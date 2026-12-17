@@ -182,9 +182,10 @@ func runChat(ctx context.Context, opts chatOptions, claude *claudeSession, promp
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		captured, notice, err := worktree.publishFinal(publishCtx)
-		if !captured {
+		if !captured || worktree.keepDisk {
 			// changes.patch にない版（入れ子のリポジトリの中身や、止めきれなかった
-			// プロセスがその後に変えた版）は、ディスクにしか残らない。
+			// プロセスがその後に変えた版、取り込みに失敗して元に戻せなかった版）は、
+			// ディスクにしか残らない。
 			keepDisk = true
 		}
 		if notice != "" {

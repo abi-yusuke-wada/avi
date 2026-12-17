@@ -171,9 +171,19 @@ func (m *Mirror) FinishImport(imp *HostImport, refused []bool) {
 	}
 }
 
-// Shared は、name がこのセッションで VM と同期するパスかを返す。
-func (m *Mirror) Shared(name string) bool {
-	return !excludedSnapshotPath(name) && !excludedFromSession(name, m.excludes)
+// ImportsHostVersion は、name の手元の版を、次の取り込みで VM へ送りうるかを
+// 返す。同期から外したパスや、まだ共有していない無視対象のファイルは送らない。
+func (m *Mirror) ImportsHostVersion(ctx context.Context, name string) (bool, error) {
+	if excludedSnapshotPath(name) || excludedFromSession(name, m.excludes) {
+		return false, nil
+	}
+	if m.published[name] {
+		return true, nil
+	}
+	// 手元の作業ツリーのスナップショットは、共有していない無視対象のファイルを
+	// 含めない。
+	ignored, err := m.ignored(ctx, name)
+	return !ignored, err
 }
 
 // importVersion は、取り込むアーカイブで、VM に求める今の版を表す。

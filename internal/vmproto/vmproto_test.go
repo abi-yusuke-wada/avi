@@ -1673,3 +1673,48 @@ func TestImportedDeletionIsNoLongerShared(t *testing.T) {
 		t.Fatalf("ignored file recreated after the import is in the snapshot: %v", files)
 	}
 }
+
+// ゲストが書き換えた版を戻せなかったと応答したら、ErrImportNotRestored を返す。
+// 接続はそのまま使える。
+func TestImportReportsUnrestoredVersions(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "import.tar")
+	if err := os.WriteFile(archive, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	go func() {
+		defer guest.Close()
+		_ = writeFrame(guest, frame{Operation: "ready", Version: protocolVersion}, nil)
+		request, err := readFrame(guest)
+		if err != nil {
+			return
+		}
+		if _, err := readChunks(guest, io.Discard, request.Size); err != nil {
+			return
+		}
+		_ = writeFrame(guest, frame{Operation: "import", Error: "restoring the VM versions failed", Unrestored: true}, nil)
+		if _, err := readFrame(guest); err == nil {
+			_ = writeFrame(guest, frame{Operation: "run"}, nil)
+		}
+	}()
+	client := NewClient(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Import(ctx, archive, 1); !errors.Is(err, ErrImportNotRestored) || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("import: %v", err)
+	}
+	if _, err := client.Run(ctx, "true"); err != nil {
+		t.Fatalf("command after the failed import: %v", err)
+	}
+}
+
+// 一時停止の後は、SIGSTOP を送った後に見たプロセスを、止まったのを確かめて
+// いなくても再開する。送る前から止まっていたものは再開しない。
+func TestResumeTargets(t *testing.T) {
+	initial := map[int]byte{10: 'S', 11: 'T', 12: 'D'}
+	seen := map[int]bool{10: true, 11: true, 12: true, 13: true}
+	if got := resumeTargets(initial, seen); !slices.Equal(got, []int{10, 12, 13}) {
+		t.Fatalf("resume %v", got)
+	}
+}

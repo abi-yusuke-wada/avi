@@ -37,6 +37,9 @@ type frame struct {
 	// PatchOmitted は、import の応答で、取り込んだ差分が大きすぎて本文に入れ
 	// なかったことを表す。
 	PatchOmitted bool `json:"patchOmitted,omitempty"`
+	// Unrestored は、import のエラー応答で、書き換えた VM の版を元に戻せず、
+	// チェックアウトの外に残したことを表す。終了時に VM のディスクを残す。
+	Unrestored bool `json:"unrestored,omitempty"`
 }
 
 func readFrame(r io.Reader) (frame, error) {

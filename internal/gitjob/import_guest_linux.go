@@ -47,6 +47,9 @@ type ImportResult struct {
 	Baseline string
 	// Refused は、アーカイブの項目と同じ順で、書き込まなかった項目を示す。
 	Refused []bool
+	// Staged は、Refused のうち、VM でステージした変更があるために書き込まな
+	// かった項目を示す。
+	Staged []bool
 	// Imported は、書き込んだ（追加または編集した）パス。
 	Imported []string
 	// Removed は、削除したパス。
@@ -64,13 +67,18 @@ type importItem struct {
 	content      string      // 書き込む版の中身（シンボリックリンクならリンク先）を置いた作業用のファイル
 }
 
+// ErrImportNotRestored は、取り込みに失敗した後、書き換えた VM の版を元に戻せ
+// なかったことを表す。戻せなかった版は、チェックアウトの外の作業用のディレクトリ
+// に残る。
+var ErrImportNotRestored = errors.New("restoring the VM versions failed")
+
 // ImportHostChanges は、PrepareImport が作ったアーカイブを、VM のチェックアウトに
-// 書き込む。各パスは、VM の今の版がアーカイブの示す版と同じで、ほかのプロセスが
-// 書き込み用に開いていないときだけ書き換える。書き込んだ版は、VM のリポジトリの
-// HEAD にコミットし、インデックスのそのパスも同じ版にする（エージェントが
-// ステージした変更のあるパスは除く）。Git に記録する版は、作業ツリーを読み直さず、
-// アーカイブの中身から、作業ツリーの .gitattributes に従って作る。途中で失敗
-// したら、書き換えたパスと HEAD を元に戻し、何も取り込まなかったものとして
+// 書き込む。各パスは、VM の今の版がアーカイブの示す版と同じで、VM 側に
+// ステージ済みの変更がなく、ほかのプロセスが書き込み用に開いていないときだけ
+// 書き換える。書き込んだ版は、VM のリポジトリの HEAD にコミットし、インデックスの
+// そのパスも同じ版にする。Git に記録する版は、作業ツリーを読み直さず、アーカイブ
+// の中身から、git add と同じく書き込んだ後の .gitattributes に従って作る。途中で
+// 失敗したら、書き換えたパスと HEAD を元に戻し、何も取り込まなかったものとして
 // エラーを返す。その間は、呼び出し側で VM のほかのプロセスを止めておくこと。
 func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath string, opts ImportOptions, log io.Writer) (ImportResult, error) {
 	result := ImportResult{Baseline: baseline}
@@ -89,11 +97,16 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		return result, err
 	}
 	result.Refused = make([]bool, len(items))
+	result.Staged = make([]bool, len(items))
 	root, err := os.Open(checkout)
 	if err != nil {
 		return result, err
 	}
 	defer root.Close()
+	staged, err := listStaged(ctx, checkout, log)
+	if err != nil {
+		return result, fmt.Errorf("list staged VM changes: %w", err)
+	}
 
 	// 1 回目は、VM の版を確かめ、書き換える前の版の中身を写す。削除はアーカイブの
 	// 先頭にあるので、追加を調べる時点で、同じ取り込みで消すパスはわかっている。
@@ -101,6 +114,13 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	before := make(map[int]fileVersion)
 	accepted := 0
 	for i, item := range items {
+		if staged.conflicts(item.name) {
+			// エージェントがステージした変更を、インデックスの更新で消さない。
+			// 作業ツリーだけに取り込むと、インデックスから戻したときに手元の
+			// 編集が消えるので、作業ツリーにも取り込まない。
+			result.Refused[i], result.Staged[i] = true, true
+			continue
+		}
 		ok, current, err := examineImport(ctx, root, item, filepath.Join(work, fmt.Sprintf("before-%d", i)), deleting, opts.Writing)
 		if err != nil {
 			return result, err
@@ -121,65 +141,22 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		return result, ctx.Err()
 	}
 
-	// 書き込む前に、Git に記録するものをすべて作っておく。
-	var inputs []hashInput
+	// 取り込む前の VM の版は、今の .gitattributes で記録する。
+	var beforeInputs []hashInput
+	var beforeVersions []fileVersion
 	for i, item := range items {
-		if result.Refused[i] {
-			continue
-		}
-		if v, ok := before[i]; ok {
-			inputs = append(inputs, hashInput{file: filepath.Join(work, fmt.Sprintf("before-%d", i)), path: item.name, link: v.kind == tar.TypeSymlink})
-		}
-		if item.kind != 0 {
-			inputs = append(inputs, hashInput{file: item.content, path: item.name, link: item.kind == tar.TypeSymlink})
+		if v, ok := before[i]; ok && !result.Refused[i] {
+			beforeInputs = append(beforeInputs, hashInput{file: filepath.Join(work, fmt.Sprintf("before-%d", i)), path: item.name, link: v.kind == tar.TypeSymlink})
+			beforeVersions = append(beforeVersions, v)
 		}
 	}
-	objects, err := hashObjects(ctx, checkout, inputs, log)
+	objects, err := hashObjects(ctx, checkout, beforeInputs, log)
 	if err != nil {
-		return result, fmt.Errorf("store imported versions: %w", err)
+		return result, fmt.Errorf("store VM versions before import: %w", err)
 	}
-	zero := strings.Repeat("0", len(baseline))
-	var beforeRecords, records []importRecord
-	for i, item := range items {
-		if result.Refused[i] {
-			continue
-		}
-		if v, ok := before[i]; ok {
-			beforeRecords = append(beforeRecords, importRecord{gitMode(v.kind, v.executable), objects[0], item.name})
-			objects = objects[1:]
-		}
-		record := importRecord{0, zero, item.name}
-		if item.kind != 0 {
-			record.mode, record.object = gitMode(item.kind, item.executable), objects[0]
-			objects = objects[1:]
-		}
-		records = append(records, record)
-	}
-	index := filepath.Join(work, "index")
-	treeBefore, err := treeWith(ctx, checkout, index, "", beforeRecords, log)
-	if err != nil {
-		return result, fmt.Errorf("record VM versions before import: %w", err)
-	}
-	treeAfter, err := treeWith(ctx, checkout, index, "", withoutDeletions(records), log)
-	if err != nil {
-		return result, fmt.Errorf("record imported versions: %w", err)
-	}
-	// 差分は上限まで持ち、超えたら捨てて残りを読み流す。
-	patch := &limitedBuffer{limit: opts.PatchLimit}
-	if err := runGit(ctx, checkout, nil, patch, log,
-		"diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-		"--src-prefix=a/", "--dst-prefix=b/", treeBefore, treeAfter, "--",
-	); err != nil {
-		return result, fmt.Errorf("write imported host changes: %w", err)
-	}
-	if patch.overflow {
-		result.PatchOmitted = true
-	} else {
-		result.Patch = patch.buf.Bytes()
-	}
-	next, err := commitWith(ctx, checkout, index, baseline, records, log)
-	if err != nil {
-		return result, fmt.Errorf("advance VM baseline: %w", err)
+	var beforeRecords []importRecord
+	for i, in := range beforeInputs {
+		beforeRecords = append(beforeRecords, importRecord{gitMode(beforeVersions[i].kind, beforeVersions[i].executable), objects[i], in.path})
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -203,15 +180,18 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 			break
 		}
 	}
+	var next string
 	if applyErr == nil {
-		// HEAD とインデックスに記録できなければ、取り込みもやめる。取り込んだのに
-		// 記録していない版は、エージェントの git checkout などで戻ってしまう。
-		applyErr = protectImport(ctx, checkout, next, records, filepath.Join(work, "protect-index"), log)
+		// 書き込んだ後の .gitattributes で記録し、HEAD とインデックスに入れる。
+		// 記録できなければ、取り込みもやめる。取り込んだのに記録していない版は、
+		// エージェントの git checkout などで戻ってしまう。
+		next, applyErr = recordImport(ctx, checkout, work, baseline, items, result.Refused, beforeRecords, opts.PatchLimit, &result, log)
 	}
 	if applyErr != nil {
+		result.Patch, result.PatchOmitted = nil, false
 		if err := rollbackImport(root, applied); err != nil {
 			keepWork = true
-			return result, fmt.Errorf("%w; restoring the VM versions failed, and they are kept in %q: %v", applyErr, work, err)
+			return result, fmt.Errorf("%w; %w, and they are kept in %q: %v", applyErr, ErrImportNotRestored, work, err)
 		}
 		return result, fmt.Errorf("%w; the VM versions were restored", applyErr)
 	}
@@ -226,6 +206,65 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	}
 	result.Baseline = next
 	return result, nil
+}
+
+// recordImport は、書き込んだ版をオブジェクトにし、取り込みの差分を result に
+// 入れ、終了時のパッチの基準を進めたコミットを返す。書き込んだ版も HEAD と
+// インデックスに記録する。
+func recordImport(ctx context.Context, checkout, work, baseline string, items []importItem, refused []bool, beforeRecords []importRecord, patchLimit int, result *ImportResult, log io.Writer) (string, error) {
+	var inputs []hashInput
+	for i, item := range items {
+		if !refused[i] && item.kind != 0 {
+			inputs = append(inputs, hashInput{file: item.content, path: item.name, link: item.kind == tar.TypeSymlink})
+		}
+	}
+	objects, err := hashObjects(ctx, checkout, inputs, log)
+	if err != nil {
+		return "", fmt.Errorf("store imported versions: %w", err)
+	}
+	zero := strings.Repeat("0", len(baseline))
+	var records []importRecord
+	for i, item := range items {
+		if refused[i] {
+			continue
+		}
+		record := importRecord{0, zero, item.name}
+		if item.kind != 0 {
+			record.mode, record.object = gitMode(item.kind, item.executable), objects[0]
+			objects = objects[1:]
+		}
+		records = append(records, record)
+	}
+	index := filepath.Join(work, "index")
+	treeBefore, err := treeWith(ctx, checkout, index, "", beforeRecords, log)
+	if err != nil {
+		return "", fmt.Errorf("record VM versions before import: %w", err)
+	}
+	treeAfter, err := treeWith(ctx, checkout, index, "", withoutDeletions(records), log)
+	if err != nil {
+		return "", fmt.Errorf("record imported versions: %w", err)
+	}
+	// 差分は上限まで持ち、超えたら捨てて残りを読み流す。
+	patch := &limitedBuffer{limit: patchLimit}
+	if err := runGit(ctx, checkout, nil, patch, log,
+		"diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+		"--src-prefix=a/", "--dst-prefix=b/", treeBefore, treeAfter, "--",
+	); err != nil {
+		return "", fmt.Errorf("write imported host changes: %w", err)
+	}
+	if patch.overflow {
+		result.PatchOmitted = true
+	} else {
+		result.Patch = patch.buf.Bytes()
+	}
+	next, err := commitWith(ctx, checkout, index, baseline, records, log)
+	if err != nil {
+		return "", fmt.Errorf("advance VM baseline: %w", err)
+	}
+	if err := protectImport(ctx, checkout, next, records, filepath.Join(work, "protect-index"), log); err != nil {
+		return "", err
+	}
+	return next, nil
 }
 
 // limitedBuffer は、limit バイトまでを持つ。超えたら持っていた分も捨て、残りを
@@ -459,6 +498,26 @@ func withoutDeletions(records []importRecord) []importRecord {
 	return out
 }
 
+// splitArguments は、args を、それぞれの合計（区切りを含む）が limit バイトを
+// 超えないように分ける。limit より長い引数は、それだけで 1 つにする。
+func splitArguments(args []string, limit int) [][]string {
+	var groups [][]string
+	for len(args) != 0 {
+		n, size := 1, len(args[0])+1
+		for n < len(args) && size+len(args[n])+1 <= limit {
+			size += len(args[n]) + 1
+			n++
+		}
+		groups = append(groups, args[:n])
+		args = args[n:]
+	}
+	return groups
+}
+
+// hashArgumentBytes は、git hash-object の 1 回の呼び出しに渡すファイル名の合計の
+// 上限。Linux の引数の上限より十分に小さくする。
+var hashArgumentBytes = 64 << 10
+
 // hashInput は、Git のオブジェクトにするファイル。path は、チェックアウトでの名前。
 type hashInput struct {
 	file, path string
@@ -471,20 +530,24 @@ type hashInput struct {
 func hashObjects(ctx context.Context, checkout string, inputs []hashInput, log io.Writer) ([]string, error) {
 	objects := make([]string, len(inputs))
 	hash := func(indexes []int, args ...string) error {
-		var out bytes.Buffer
-		files := make([]string, len(indexes))
+		names := make([]string, len(indexes))
 		for i, n := range indexes {
-			files[i] = inputs[n].file
+			names[i] = inputs[n].file
 		}
-		if err := runGit(ctx, checkout, nil, &out, log, append(append([]string{"hash-object", "-w"}, args...), append([]string{"--"}, files...)...)...); err != nil {
-			return err
-		}
-		ids := strings.Fields(out.String())
-		if len(ids) != len(indexes) {
-			return fmt.Errorf("git hash-object returned %d objects for %d files", len(ids), len(indexes))
-		}
-		for i, n := range indexes {
-			objects[n] = ids[i]
+		// 引数の長さの上限を超えないよう、分けて渡す。
+		for _, files := range splitArguments(names, hashArgumentBytes) {
+			var out bytes.Buffer
+			if err := runGit(ctx, checkout, nil, &out, log, append(append([]string{"hash-object", "-w"}, args...), append([]string{"--"}, files...)...)...); err != nil {
+				return err
+			}
+			ids := strings.Fields(out.String())
+			if len(ids) != len(files) {
+				return fmt.Errorf("git hash-object returned %d objects for %d files", len(ids), len(files))
+			}
+			for i, id := range ids {
+				objects[indexes[i]] = id
+			}
+			indexes = indexes[len(files):]
 		}
 		return nil
 	}
@@ -674,11 +737,11 @@ func applyImport(ctx context.Context, root *os.File, work string, i int, item im
 	if importBeforePlace != nil {
 		importBeforePlace(item.name, source)
 	}
-	// 退けた後に同じ名前を作られていたら、上書きせずに失敗する。
+	// 退けた後に同じ名前を作られていたら、上書きせずに失敗する。書き込んだ版の
+	// 中身は、Git に記録するまで作業用のディレクトリにも残す。
 	if err := os.Link(source, entry); err != nil {
 		return p, err
 	}
-	os.Remove(source)
 	placed, err := os.Lstat(entry)
 	if err != nil {
 		return p, err
@@ -796,8 +859,8 @@ func checkoutHasVersion(ctx context.Context, root *os.File, name, expect string)
 // protectImport は、取り込んだ版を VM のリポジトリの HEAD にコミットし、
 // インデックスのそのパスも同じ版にする。エージェントが git checkout などで
 // 作業ツリーを HEAD やインデックスに戻しても、取り込んだ手元の編集を戻さない
-// ようにする。エージェントがステージした変更のあるパスは、エージェントのものと
-// して残す。baseline は終了時のパッチの基準で、Git の gc が消さないよう参照に
+// ようにする。確かめた後にエージェントが変更をステージしていたら、それを消さない
+// よう失敗する。baseline は終了時のパッチの基準で、Git の gc が消さないよう参照に
 // 置く。失敗したら HEAD を元に戻す。index は使い捨ての一時インデックス。
 func protectImport(ctx context.Context, checkout, baseline string, records []importRecord, index string, log io.Writer) error {
 	if err := runGit(ctx, checkout, nil, log, log, "update-ref", "refs/avi/baseline", baseline); err != nil {
@@ -811,18 +874,13 @@ func protectImport(ctx context.Context, checkout, baseline string, records []imp
 	if err != nil {
 		return fmt.Errorf("list staged VM changes: %w", err)
 	}
-	var kept []importRecord
 	for _, r := range records {
+		// 確かめた後にステージされた。エージェントの変更を消さないよう、やめる。
 		if staged.conflicts(r.path) {
-			fmt.Fprintf(log, "keep the staged VM change to %q instead of the imported host version\n", r.path)
-			continue
+			return fmt.Errorf("the VM staged a change to %q during the import", r.path)
 		}
-		kept = append(kept, r)
 	}
-	if len(kept) == 0 {
-		return nil
-	}
-	tree, err := treeWith(ctx, checkout, index, head, kept, log)
+	tree, err := treeWith(ctx, checkout, index, head, records, log)
 	if err != nil {
 		return fmt.Errorf("commit imported host changes in the VM: %w", err)
 	}
@@ -842,7 +900,7 @@ func protectImport(ctx context.Context, checkout, baseline string, records []imp
 			return fmt.Errorf("commit imported host changes in the VM: %w", err)
 		}
 	}
-	if err := runGitInput(ctx, checkout, nil, indexInfo(kept), log, log, "update-index", "-z", "--index-info"); err != nil {
+	if err := runGitInput(ctx, checkout, nil, indexInfo(records), log, log, "update-index", "-z", "--index-info"); err != nil {
 		err = fmt.Errorf("record imported host changes in the VM index: %w", err)
 		if commit != "" {
 			if undo := runGit(context.WithoutCancel(ctx), checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",

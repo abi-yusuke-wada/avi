@@ -1,6 +1,8 @@
 package gitjob
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -204,9 +206,9 @@ func TestImportHostChangesHandlesTypesAndNestedCheckouts(t *testing.T) {
 	again.Close()
 }
 
-// エージェントがステージした変更のあるパスは、作業ツリーには取り込むが、
-// インデックスと HEAD はエージェントのものとして残す。ほかのプロセスが書き込み用に
-// 開いているファイルは書き換えない。
+// エージェントがステージした変更のあるパスは、作業ツリーが記録と同じでも
+// 書き換えない（インデックスから戻すと手元の編集が消えるので、作業ツリーにも
+// 入れない）。ほかのプロセスが書き込み用に開いているファイルも書き換えない。
 func TestImportHostChangesKeepsStagedAndOpenVMFiles(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "staged", "base\n")
@@ -226,18 +228,19 @@ func TestImportHostChangesKeepsStagedAndOpenVMFiles(t *testing.T) {
 	}
 	writing := func(info fs.FileInfo) bool { return os.SameFile(info, open) }
 
-	_, refused := f.importHost(&baseline, ImportOptions{Writing: writing})
-	if !slices.Equal(refused, []string{"open"}) {
+	result, refused := f.importHost(&baseline, ImportOptions{Writing: writing})
+	if !slices.Equal(refused, []string{"open", "staged"}) {
 		t.Fatalf("refused %q", refused)
 	}
+	// アーカイブの項目は名前の順（free、open、staged）。
+	if !slices.Equal(result.Staged, []bool{false, false, true}) {
+		t.Fatalf("refused for staged changes: %v", result.Staged)
+	}
 	checkMirrorFile(t, f.vm, "free", "host\n")
-	checkMirrorFile(t, f.vm, "staged", "host\n")
+	checkMirrorFile(t, f.vm, "staged", "base\n")
 	checkMirrorFile(t, f.vm, "open", "base\n")
 	if got := f.vmGit("show", ":staged"); got != "VM staged" {
 		t.Fatalf("staged VM version after import: %q", got)
-	}
-	if got := f.vmGit("show", "HEAD:staged"); got != "base" {
-		t.Fatalf("HEAD version of the staged path after import: %q", got)
 	}
 	if got := f.vmGit("show", "HEAD:free"); got != "host" {
 		t.Fatalf("HEAD version after import: %q", got)
@@ -373,6 +376,91 @@ func TestImportHostChangesNormalizesLikeGitAdd(t *testing.T) {
 	}
 }
 
+// 同じ取り込みで .gitattributes も変わったら、書き込んだ後の属性で記録する。
+func TestImportHostChangesUsesImportedAttributes(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "base", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt text eol=lf\n")
+	writeMirrorFile(t, f.repo, "f.txt", "host\r\n")
+	f.importHost(&baseline, ImportOptions{})
+	var diff strings.Builder
+	if err := Diff(f.ctx, f.vm, "", baseline, &diff, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if diff.Len() != 0 {
+		t.Fatalf("VM patch after importing attributes with a CRLF file:\n%s", diff.String())
+	}
+	if status := f.vmGit("status", "--porcelain"); status != "" {
+		t.Fatalf("VM git status: %q", status)
+	}
+}
+
+// ファイル名が多くても、git hash-object の引数を分けて、入力の順に ID を返す。
+func TestHashObjectsSplitsArguments(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "base", "base\n")
+	f.start()
+	original := hashArgumentBytes
+	hashArgumentBytes = 1
+	defer func() { hashArgumentBytes = original }()
+	var inputs []hashInput
+	var want []string
+	for i := range 5 {
+		name := filepath.Join(t.TempDir(), "content")
+		if err := os.WriteFile(name, []byte(fmt.Sprintf("content %d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inputs = append(inputs, hashInput{file: name, path: fmt.Sprintf("f%d", i)})
+		want = append(want, f.vmGit("hash-object", name))
+	}
+	got, err := hashObjects(f.ctx, f.vm, inputs, io.Discard)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("objects %q, want %q: %v", got, want, err)
+	}
+}
+
+// 引数は、合計が上限を超えないように分ける。
+func TestSplitArguments(t *testing.T) {
+	groups := splitArguments([]string{"aaa", "bb", "c", "dddddd", "e"}, 7)
+	want := [][]string{{"aaa", "bb"}, {"c"}, {"dddddd"}, {"e"}}
+	if !slices.EqualFunc(groups, want, slices.Equal[[]string]) {
+		t.Fatalf("groups %q, want %q", groups, want)
+	}
+}
+
+// 書き換えた VM の版を戻せなかったら、ErrImportNotRestored を返し、退けた版の
+// 場所を伝える。
+func TestImportHostChangesReportsUnrestoredVersions(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.repo, "a", "host\n")
+	imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	importBeforePlace = func(name, source string) {
+		// 置く前に、別のファイルが同じ名前を使う。置くことも戻すこともできない。
+		os.WriteFile(filepath.Join(f.vm, name), []byte("other\n"), 0o600)
+	}
+	defer func() { importBeforePlace = nil }()
+	_, err = ImportHostChanges(f.ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard)
+	if !errors.Is(err, ErrImportNotRestored) {
+		t.Fatalf("import: %v", err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(filepath.Dir(f.vm), "avi-import-*", "backup-*"))
+	if len(kept) != 1 || !strings.Contains(err.Error(), filepath.Dir(filepath.Dir(kept[0]))) {
+		t.Fatalf("kept %q, error %v", kept, err)
+	}
+	if data, err := os.ReadFile(kept[0]); err != nil || string(data) != "base\n" {
+		t.Fatalf("kept VM version %q, %v", data, err)
+	}
+}
+
 // 手元でディレクトリをファイルに置き換えても、VM のそのディレクトリに消さない
 // 子ディレクトリ（空のものも）があれば、そのパスだけを取り込まない。ほかの
 // 変更は取り込む。
@@ -470,5 +558,19 @@ func TestLimitedBuffer(t *testing.T) {
 	}
 	if !b.overflow || b.buf.Len() != 0 {
 		t.Fatalf("overflow %v, kept %d bytes", b.overflow, b.buf.Len())
+	}
+}
+
+// 手元の版を VM へ送るのは、同期するパスで、無視対象なら共有済みのものだけ。
+func TestImportsHostVersion(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "tracked", "base\n")
+	writeMirrorFile(t, f.repo, ".gitignore", "*.log\n")
+	f.start()
+	for name, want := range map[string]bool{"tracked": true, "new.txt": true, "local.log": false, "secrets/token": false} {
+		got, err := f.mirror.ImportsHostVersion(f.ctx, name)
+		if err != nil || got != want {
+			t.Errorf("ImportsHostVersion(%q) = %v, %v", name, got, err)
+		}
 	}
 }

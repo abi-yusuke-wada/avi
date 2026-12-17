@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -243,11 +244,12 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 	case "import":
 		var result gitjob.ImportResult
 		if result, err = g.importHost(ctx, archive); err == nil {
-			refused := encodeRefused(result.Refused)
-			response.Size = int64(len(refused) + len(result.Patch))
-			body = io.MultiReader(bytes.NewReader(refused), bytes.NewReader(result.Patch))
+			refused, staged := encodeRefused(result.Refused), encodeRefused(result.Staged)
+			response.Size = int64(len(refused) + len(staged) + len(result.Patch))
+			body = io.MultiReader(bytes.NewReader(refused), bytes.NewReader(staged), bytes.NewReader(result.Patch))
 			response.PatchOmitted = result.PatchOmitted
 		}
+		response.Unrestored = errors.Is(err, gitjob.ErrImportNotRestored)
 	case "run", "verify":
 		var output []byte
 		if request.Operation == "verify" {
@@ -753,18 +755,28 @@ func pauseOwnProcesses(ctx context.Context) (resume func(), writing func(fs.File
 	if err != nil {
 		return nil, nil, err
 	}
+	// SIGSTOP を送った後に見たプロセスは、止まったのを確かめていなくても、再開の
+	// 対象にする。割り込めない待ちの間は、止まるのが遅れる。
 	var states map[int]byte
+	seen := make(map[int]bool)
+	observe := func() error {
+		current, err := ownProcessStates()
+		if err != nil {
+			return err
+		}
+		states = current
+		for pid := range current {
+			seen[pid] = true
+		}
+		return nil
+	}
 	resume = func() {
-		for pid, state := range states {
-			if stoppedState(state) && !stoppedState(initial[pid]) {
-				_ = syscall.Kill(pid, syscall.SIGCONT)
-			}
+		for _, pid := range resumeTargets(initial, seen) {
+			_ = syscall.Kill(pid, syscall.SIGCONT)
 		}
 	}
 	fail := func(err error) (func(), func(fs.FileInfo) bool, error) {
-		if current, listErr := ownProcessStates(); listErr == nil {
-			states = current
-		}
+		_ = observe()
 		resume()
 		return nil, nil, err
 	}
@@ -774,7 +786,7 @@ func pauseOwnProcesses(ctx context.Context) (resume func(), writing func(fs.File
 		if err := syscall.Kill(-1, syscall.SIGSTOP); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fail(fmt.Errorf("pause command processes: %w", err))
 		}
-		if states, err = ownProcessStates(); err != nil {
+		if err := observe(); err != nil {
 			return fail(err)
 		}
 		running := 0
@@ -808,6 +820,20 @@ func pauseOwnProcesses(ctx context.Context) (resume func(), writing func(fs.File
 		st, ok := info.Sys().(*syscall.Stat_t)
 		return ok && open[[2]uint64{uint64(st.Dev), st.Ino}]
 	}, nil
+}
+
+// resumeTargets は、一時停止の後に再開するプロセスを返す。SIGSTOP を送った後に
+// 見たプロセスのうち、送る前から止まっていたもの（エージェントが止めたものなど）
+// を除く。
+func resumeTargets(initial map[int]byte, seen map[int]bool) []int {
+	var pids []int
+	for pid := range seen {
+		if !stoppedState(initial[pid]) {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	return pids
 }
 
 func stoppedState(state byte) bool {

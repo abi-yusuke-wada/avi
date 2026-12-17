@@ -735,7 +735,52 @@ func (g *checkoutTestGuest) Import(ctx context.Context, archive string, _ int) (
 		return vmproto.ImportResult{}, err
 	}
 	g.baseline = result.Baseline
-	return vmproto.ImportResult{Refused: result.Refused, Patch: result.Patch}, nil
+	return vmproto.ImportResult{Refused: result.Refused, Staged: result.Staged, Patch: result.Patch}, nil
+}
+
+// unrestoredTestGuest は、取り込みに失敗し、書き換えた VM の版を戻せなかったと
+// 応答する。
+type unrestoredTestGuest struct{ worktreeTestGuest }
+
+func (unrestoredTestGuest) Import(context.Context, string, int) (vmproto.ImportResult, error) {
+	return vmproto.ImportResult{}, errors.Join(vmproto.ErrImportNotRestored, errors.New("guest import: restoring the VM versions failed"))
+}
+
+// 取り込みに失敗した VM が版を戻せなかったら、終了時に VM のディスクを残す。
+func TestLiveWorktreeKeepsDiskWhenImportIsNotRestored(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := liveWorktree{guest: &unrestoredTestGuest{}, mirror: mirror, scratch: scratch, out: out}
+	note := w.importHost(ctx)
+	if !w.keepDisk || !strings.Contains(note, "remain only on the VM disk") {
+		t.Fatalf("keep disk %v, note %q", w.keepDisk, note)
+	}
+}
+
+// VM でステージした変更のために取り込まなかったパスは、ほかの理由と分けて伝える。
+func TestImportNoteSeparatesStagedPaths(t *testing.T) {
+	changes := []gitjob.HostChange{{Path: "a", Change: "edited"}, {Path: "b", Change: "edited"}, {Path: "c", Change: "added"}}
+	note := importNote(changes, vmproto.ImportResult{Refused: []bool{false, true, true}, Staged: []bool{false, false, true}})
+	staged := strings.Index(note, "staged changes")
+	if staged < 0 || !strings.Contains(note[staged-60:], `"c"`) || !strings.Contains(note, `to "b": the VM changed`) || !strings.Contains(note, `"a" (edited)`) {
+		t.Fatalf("note: %s", note)
+	}
 }
 
 // コマンドの前に、手元だけで変えたファイルを VM に取り込み、コマンドはその版を
