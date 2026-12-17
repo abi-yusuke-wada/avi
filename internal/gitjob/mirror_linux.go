@@ -415,9 +415,10 @@ func (m *Mirror) reconcile(ctx context.Context, archive, resolving string, keepH
 			}
 			// VM の版はスナップショットにないので、受け入れたとは記録しない。後続の
 			// コマンドを止めている競合だけを外す。VM の版が後で届き、なお手元と
-			// 異なれば、改めて競合になる。
+			// 異なれば、改めて競合になる。VM はこのパスへの取り込みも断るので、
+			// VM の版はそのまま残る。
 			delete(m.pending, resolving)
-			return m.conflicts(), "", nil
+			return m.conflicts(), "the VM keeps its version because it has this path in a submodule or nested repository, which Avi does not import into", nil
 		}
 		guest := want[resolving]
 		host, err := m.observeHost(ctx, root, resolving)

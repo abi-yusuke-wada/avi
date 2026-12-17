@@ -37,21 +37,6 @@ type frame struct {
 	// PatchOmitted は、import の応答で、取り込んだ差分が大きすぎて本文に入れ
 	// なかったことを表す。
 	PatchOmitted bool `json:"patchOmitted,omitempty"`
-	// GitError は、import の応答で、取り込んだ版を VM の HEAD とインデックスに
-	// 記録できなかった理由。ゲストは次のコマンドの前にやり直す。
-	GitError string `json:"gitError,omitempty"`
-	// Notice は、run の応答で、コマンドの出力とは別にホストへ伝えること。
-	Notice string `json:"notice,omitempty"`
-}
-
-// maxNotice は、応答のヘッダーに入れる説明の上限のバイト数。
-const maxNotice = 4096
-
-func limitNotice(s string) string {
-	if len(s) <= maxNotice {
-		return s
-	}
-	return s[:maxNotice-3] + "..."
 }
 
 func readFrame(r io.Reader) (frame, error) {

@@ -2,7 +2,6 @@ package gitjob
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -17,14 +16,18 @@ import (
 )
 
 // importBeforeApply は、テストが、確かめた後から書き込むまでの間に VM の版を
-// 変えるのに使う。
-var importBeforeApply func()
+// 変えるのに使う。importBeforePlace は、テストが、取り込む版を置く直前に
+// 失敗させるのに使う。
+var (
+	importBeforeApply func()
+	importBeforePlace func(name, source string)
+)
 
-// ImportRecord は、取り込んだ 1 つのパスを Git に記録する版。Mode が 0 なら削除。
-type ImportRecord struct {
-	Mode   uint32
-	Object string
-	Path   string
+// importRecord は、取り込んだ 1 つのパスを Git に記録する版。mode が 0 なら削除。
+type importRecord struct {
+	mode   uint32
+	object string
+	path   string
 }
 
 // ImportOptions は、VM で手元の変更を取り込むときの設定。
@@ -44,10 +47,10 @@ type ImportResult struct {
 	Baseline string
 	// Refused は、アーカイブの項目と同じ順で、書き込まなかった項目を示す。
 	Refused []bool
-	// Imported は、書き込んだパス。
+	// Imported は、書き込んだ（追加または編集した）パス。
 	Imported []string
-	// Records は、書き込んだ版。ProtectImported に渡す。
-	Records []ImportRecord
+	// Removed は、削除したパス。
+	Removed []string
 	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
 	Patch []byte
 	// PatchOmitted は、差分が PatchLimit を超えたので Patch を空にしたことを表す。
@@ -62,21 +65,18 @@ type importItem struct {
 }
 
 // ImportHostChanges は、PrepareImport が作ったアーカイブを、VM のチェックアウトに
-// 書き込む。各パスは、VM の今の版がアーカイブの示す版と同じで、VM 側に
-// ステージ済みの変更がなく、ほかのプロセスが書き込み用に開いていないときだけ
-// 書き換える。Git に記録する版は、作業ツリーを読み直さず、アーカイブの中身から
-// 作る。書き込みの途中で失敗したら、それまでに書き換えたパスを VM の版に戻し、
-// 何も取り込まなかったものとしてエラーを返す。書き込みの間は、呼び出し側で
-// VM のほかのプロセスを止めておくこと。
+// 書き込む。各パスは、VM の今の版がアーカイブの示す版と同じで、ほかのプロセスが
+// 書き込み用に開いていないときだけ書き換える。書き込んだ版は、VM のリポジトリの
+// HEAD にコミットし、インデックスのそのパスも同じ版にする（エージェントが
+// ステージした変更のあるパスは除く）。Git に記録する版は、作業ツリーを読み直さず、
+// アーカイブの中身から、作業ツリーの .gitattributes に従って作る。途中で失敗
+// したら、書き換えたパスと HEAD を元に戻し、何も取り込まなかったものとして
+// エラーを返す。その間は、呼び出し側で VM のほかのプロセスを止めておくこと。
 func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath string, opts ImportOptions, log io.Writer) (ImportResult, error) {
 	result := ImportResult{Baseline: baseline}
 	work, err := os.MkdirTemp(filepath.Dir(checkout), "avi-import-")
 	if err != nil {
 		return result, fmt.Errorf("create import directory: %w", err)
-	}
-	if strings.ContainsRune(work, '\n') {
-		os.Remove(work)
-		return result, fmt.Errorf("import directory %q contains a newline", work)
 	}
 	keepWork := false
 	defer func() {
@@ -94,10 +94,6 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		return result, err
 	}
 	defer root.Close()
-	staged, err := listStaged(ctx, checkout, log)
-	if err != nil {
-		return result, fmt.Errorf("list staged VM changes: %w", err)
-	}
 
 	// 1 回目は、VM の版を確かめ、書き換える前の版の中身を写す。削除はアーカイブの
 	// 先頭にあるので、追加を調べる時点で、同じ取り込みで消すパスはわかっている。
@@ -105,7 +101,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	before := make(map[int]fileVersion)
 	accepted := 0
 	for i, item := range items {
-		ok, current, err := examineImport(ctx, root, item, filepath.Join(work, fmt.Sprintf("before-%d", i)), staged, deleting, opts.Writing)
+		ok, current, err := examineImport(ctx, root, item, filepath.Join(work, fmt.Sprintf("before-%d", i)), deleting, opts.Writing)
 		if err != nil {
 			return result, err
 		}
@@ -126,62 +122,62 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	}
 
 	// 書き込む前に、Git に記録するものをすべて作っておく。
-	var files []string
-	for i, item := range items {
-		if result.Refused[i] {
-			continue
-		}
-		if _, ok := before[i]; ok {
-			files = append(files, filepath.Join(work, fmt.Sprintf("before-%d", i)))
-		}
-		if item.kind != 0 {
-			files = append(files, item.content)
-		}
-	}
-	objects, err := hashObjects(ctx, checkout, files, log)
-	if err != nil {
-		return result, fmt.Errorf("store imported versions: %w", err)
-	}
-	zero := strings.Repeat("0", len(baseline))
-	var beforeRecords, afterRecords []ImportRecord
+	var inputs []hashInput
 	for i, item := range items {
 		if result.Refused[i] {
 			continue
 		}
 		if v, ok := before[i]; ok {
-			beforeRecords = append(beforeRecords, ImportRecord{Mode: gitMode(v.kind, v.executable), Object: objects[0], Path: item.name})
-			objects = objects[1:]
+			inputs = append(inputs, hashInput{file: filepath.Join(work, fmt.Sprintf("before-%d", i)), path: item.name, link: v.kind == tar.TypeSymlink})
 		}
-		record := ImportRecord{Object: zero, Path: item.name}
 		if item.kind != 0 {
-			record.Mode, record.Object = gitMode(item.kind, item.executable), objects[0]
+			inputs = append(inputs, hashInput{file: item.content, path: item.name, link: item.kind == tar.TypeSymlink})
+		}
+	}
+	objects, err := hashObjects(ctx, checkout, inputs, log)
+	if err != nil {
+		return result, fmt.Errorf("store imported versions: %w", err)
+	}
+	zero := strings.Repeat("0", len(baseline))
+	var beforeRecords, records []importRecord
+	for i, item := range items {
+		if result.Refused[i] {
+			continue
+		}
+		if v, ok := before[i]; ok {
+			beforeRecords = append(beforeRecords, importRecord{gitMode(v.kind, v.executable), objects[0], item.name})
 			objects = objects[1:]
 		}
-		result.Records = append(result.Records, record)
-		afterRecords = append(afterRecords, record)
+		record := importRecord{0, zero, item.name}
+		if item.kind != 0 {
+			record.mode, record.object = gitMode(item.kind, item.executable), objects[0]
+			objects = objects[1:]
+		}
+		records = append(records, record)
 	}
 	index := filepath.Join(work, "index")
 	treeBefore, err := treeWith(ctx, checkout, index, "", beforeRecords, log)
 	if err != nil {
 		return result, fmt.Errorf("record VM versions before import: %w", err)
 	}
-	treeAfter, err := treeWith(ctx, checkout, index, "", withoutDeletions(afterRecords), log)
+	treeAfter, err := treeWith(ctx, checkout, index, "", withoutDeletions(records), log)
 	if err != nil {
 		return result, fmt.Errorf("record imported versions: %w", err)
 	}
-	var patch bytes.Buffer
-	if err := runGit(ctx, checkout, nil, &patch, log,
+	// 差分は上限まで持ち、超えたら捨てて残りを読み流す。
+	patch := &limitedBuffer{limit: opts.PatchLimit}
+	if err := runGit(ctx, checkout, nil, patch, log,
 		"diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
 		"--src-prefix=a/", "--dst-prefix=b/", treeBefore, treeAfter, "--",
 	); err != nil {
 		return result, fmt.Errorf("write imported host changes: %w", err)
 	}
-	if opts.PatchLimit > 0 && patch.Len() > opts.PatchLimit {
+	if patch.overflow {
 		result.PatchOmitted = true
 	} else {
-		result.Patch = patch.Bytes()
+		result.Patch = patch.buf.Bytes()
 	}
-	next, err := commitWith(ctx, checkout, index, baseline, result.Records, log)
+	next, err := commitWith(ctx, checkout, index, baseline, records, log)
 	if err != nil {
 		return result, fmt.Errorf("advance VM baseline: %w", err)
 	}
@@ -190,7 +186,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	}
 
 	// 2 回目に書き込む。書き換えるパスの VM の版は作業用のディレクトリへ退けて
-	// おき、途中で失敗したら戻す。ここからは取り消しで止めない。
+	// おき、途中で失敗したら戻す。書き込みは取り消しで止めない。
 	if importBeforeApply != nil {
 		importBeforeApply()
 	}
@@ -207,6 +203,11 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 			break
 		}
 	}
+	if applyErr == nil {
+		// HEAD とインデックスに記録できなければ、取り込みもやめる。取り込んだのに
+		// 記録していない版は、エージェントの git checkout などで戻ってしまう。
+		applyErr = protectImport(ctx, checkout, next, records, filepath.Join(work, "protect-index"), log)
+	}
 	if applyErr != nil {
 		if err := rollbackImport(root, applied); err != nil {
 			keepWork = true
@@ -215,12 +216,36 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		return result, fmt.Errorf("%w; the VM versions were restored", applyErr)
 	}
 	for i, item := range items {
-		if !result.Refused[i] {
+		switch {
+		case result.Refused[i]:
+		case item.kind == 0:
+			result.Removed = append(result.Removed, item.name)
+		default:
 			result.Imported = append(result.Imported, item.name)
 		}
 	}
 	result.Baseline = next
 	return result, nil
+}
+
+// limitedBuffer は、limit バイトまでを持つ。超えたら持っていた分も捨て、残りを
+// 読み流す。limit が 0 なら上限なし。
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.overflow {
+		return len(p), nil
+	}
+	if b.limit > 0 && b.buf.Len()+len(p) > b.limit {
+		b.overflow = true
+		b.buf = bytes.Buffer{}
+		return len(p), nil
+	}
+	return b.buf.Write(p)
 }
 
 // readImportArchive は、書き込む前にアーカイブ全体を検証し、書き込む版の中身を
@@ -287,11 +312,7 @@ func writeNewFile(name string, contents io.Reader) error {
 
 // examineImport は、item を書き換えてよいかを返す。VM に書き換える前の版が
 // あれば、その中身を file に写し、版を current で返す。
-func examineImport(ctx context.Context, root *os.File, item importItem, file string, staged stagedSet, deleting map[string]bool, writing func(fs.FileInfo) bool) (ok bool, current fileVersion, err error) {
-	if staged.conflicts(item.name) {
-		// エージェントがステージした変更を、インデックスの更新で消さない。
-		return false, current, nil
-	}
+func examineImport(ctx context.Context, root *os.File, item importItem, file string, deleting map[string]bool, writing func(fs.FileInfo) bool) (ok bool, current fileVersion, err error) {
 	none := importVersion(fileVersion{})
 	if item.expect == none && ancestorIn(item.name, deleting) {
 		// 親のファイルやシンボリックリンクは、同じ取り込みで先に消す。書き込む直前に
@@ -356,17 +377,24 @@ func ancestorIn(name string, set map[string]bool) bool {
 	return false
 }
 
-// onlyDeletionsUnder は、ディレクトリ dir（チェックアウトでの名前は name）の中が、
-// deleting にあるファイルとディレクトリだけかを返す。
+// onlyDeletionsUnder は、ディレクトリ dir（チェックアウトでの名前は name）が、
+// deleting にあるファイルを同じ取り込みで消した後に空になるかを返す。もともと
+// 空のディレクトリは、書き込むときに消し、失敗したら作り直す。削除の後に片付ける
+// のは空になった親ディレクトリだけなので、消すファイルを含まない子ディレクトリ
+// （空のものも）があれば、置き換えられない。
 func onlyDeletionsUnder(dir, name string, deleting map[string]bool) bool {
+	return onlyDeletionsIn(dir, name, deleting, true)
+}
+
+func onlyDeletionsIn(dir, name string, deleting map[string]bool, top bool) bool {
 	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if err != nil || (!top && len(entries) == 0) {
 		return false
 	}
 	for _, e := range entries {
 		child := path.Join(name, e.Name())
 		if e.IsDir() {
-			if !onlyDeletionsUnder(filepath.Join(dir, e.Name()), child, deleting) {
+			if !onlyDeletionsIn(filepath.Join(dir, e.Name()), child, deleting, false) {
 				return false
 			}
 		} else if !deleting[child] {
@@ -421,49 +449,127 @@ func gitMode(kind byte, executable fs.FileMode) uint32 {
 	}
 }
 
-func withoutDeletions(records []ImportRecord) []ImportRecord {
-	var out []ImportRecord
+func withoutDeletions(records []importRecord) []importRecord {
+	var out []importRecord
 	for _, r := range records {
-		if r.Mode != 0 {
+		if r.mode != 0 {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
-// hashObjects は、files の中身を、フィルターを通さずにオブジェクトとして保存し、
-// 同じ順で ID を返す。
-func hashObjects(ctx context.Context, checkout string, files []string, log io.Writer) ([]string, error) {
-	if len(files) == 0 {
-		return nil, nil
+// hashInput は、Git のオブジェクトにするファイル。path は、チェックアウトでの名前。
+type hashInput struct {
+	file, path string
+	link       bool // シンボリックリンクのリンク先。フィルターを通さない
+}
+
+// hashObjects は、inputs の中身をオブジェクトとして保存し、同じ順で ID を返す。
+// 通常ファイルは、git add と同じく、チェックアウトでの名前に対する
+// .gitattributes と core.autocrlf のフィルター（改行の正規化など）を通す。
+func hashObjects(ctx context.Context, checkout string, inputs []hashInput, log io.Writer) ([]string, error) {
+	objects := make([]string, len(inputs))
+	hash := func(indexes []int, args ...string) error {
+		var out bytes.Buffer
+		files := make([]string, len(indexes))
+		for i, n := range indexes {
+			files[i] = inputs[n].file
+		}
+		if err := runGit(ctx, checkout, nil, &out, log, append(append([]string{"hash-object", "-w"}, args...), append([]string{"--"}, files...)...)...); err != nil {
+			return err
+		}
+		ids := strings.Fields(out.String())
+		if len(ids) != len(indexes) {
+			return fmt.Errorf("git hash-object returned %d objects for %d files", len(ids), len(indexes))
+		}
+		for i, n := range indexes {
+			objects[n] = ids[i]
+		}
+		return nil
 	}
-	var out bytes.Buffer
-	input := strings.NewReader(strings.Join(files, "\n") + "\n")
-	if err := runGitInput(ctx, checkout, nil, input, &out, log, "hash-object", "-w", "--no-filters", "--stdin-paths"); err != nil {
+	var paths []string
+	for _, in := range inputs {
+		if !in.link {
+			paths = append(paths, in.path)
+		}
+	}
+	filtered, err := filteredPaths(ctx, checkout, paths, log)
+	if err != nil {
 		return nil, err
 	}
-	var objects []string
-	scanner := bufio.NewScanner(&out)
-	for scanner.Scan() {
-		objects = append(objects, scanner.Text())
+	// フィルターの効かないものは、まとめて 1 回で保存する。
+	var plain []int
+	byPath := make(map[string][]int)
+	var order []string
+	for i, in := range inputs {
+		if in.link || !filtered[in.path] {
+			plain = append(plain, i)
+			continue
+		}
+		if _, ok := byPath[in.path]; !ok {
+			order = append(order, in.path)
+		}
+		byPath[in.path] = append(byPath[in.path], i)
 	}
-	if len(objects) != len(files) {
-		return nil, fmt.Errorf("git hash-object returned %d objects for %d files", len(objects), len(files))
+	if len(plain) != 0 {
+		if err := hash(plain, "--no-filters"); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range order {
+		if err := hash(byPath[name], "--path="+name); err != nil {
+			return nil, err
+		}
 	}
 	return objects, nil
 }
 
-func indexInfo(records []ImportRecord) io.Reader {
+// filteredPaths は、paths のうち、git add がフィルターを通しうるもの（属性が
+// 1 つでも付いているもの）を返す。core.autocrlf が有効なら、すべてを返す。
+func filteredPaths(ctx context.Context, checkout string, paths []string, log io.Writer) (map[string]bool, error) {
+	filtered := make(map[string]bool)
+	if len(paths) == 0 {
+		return filtered, nil
+	}
+	autocrlf, err := gitOutput(ctx, checkout, log, "config", "--default", "false", "core.autocrlf")
+	if err != nil {
+		return nil, fmt.Errorf("read core.autocrlf: %w", err)
+	}
+	if autocrlf != "false" {
+		for _, name := range paths {
+			filtered[name] = true
+		}
+		return filtered, nil
+	}
+	var list strings.Builder
+	for _, name := range paths {
+		list.WriteString(name)
+		list.WriteByte(0)
+	}
+	var out bytes.Buffer
+	if err := runGitInput(ctx, checkout, nil, strings.NewReader(list.String()), &out, log, "check-attr", "-z", "--stdin", "-a"); err != nil {
+		return nil, fmt.Errorf("read Git attributes: %w", err)
+	}
+	// 出力は、パス、属性、値を NUL で区切って並べたもの。
+	fields := strings.Split(out.String(), "\x00")
+	for i := 0; i+2 < len(fields); i += 3 {
+		filtered[fields[i]] = true
+	}
+	return filtered, nil
+}
+
+func indexInfo(records []importRecord) io.Reader {
 	var b strings.Builder
 	for _, r := range records {
-		fmt.Fprintf(&b, "%o %s\t%s\x00", r.Mode, r.Object, r.Path)
+		fmt.Fprintf(&b, "%o %s\t%s\x00", r.mode, r.object, r.path)
 	}
 	return strings.NewReader(b.String())
 }
 
 // treeWith は、base（空なら空のツリー）に records を足したツリーを、一時インデックス
 // index で作る。
-func treeWith(ctx context.Context, checkout, index, base string, records []ImportRecord, log io.Writer) (string, error) {
+func treeWith(ctx context.Context, checkout, index, base string, records []importRecord, log io.Writer) (string, error) {
 	env := []string{"GIT_INDEX_FILE=" + index}
 	os.Remove(index)
 	readTree := []string{"read-tree", "--empty"}
@@ -486,7 +592,7 @@ func treeWith(ctx context.Context, checkout, index, base string, records []Impor
 }
 
 // commitWith は、parent のツリーに records を足したコミットを作る。
-func commitWith(ctx context.Context, checkout, index, parent string, records []ImportRecord, log io.Writer) (string, error) {
+func commitWith(ctx context.Context, checkout, index, parent string, records []importRecord, log io.Writer) (string, error) {
 	tree, err := treeWith(ctx, checkout, index, parent, records, log)
 	if err != nil {
 		return "", err
@@ -498,9 +604,10 @@ func commitWith(ctx context.Context, checkout, index, parent string, records []I
 
 // importPlacement は、1 つのパスへの書き込みで変えたこと。
 type importPlacement struct {
-	name   string
-	backup string      // 退けた VM の版。"" なら退けていない
-	placed fs.FileInfo // 置いた取り込みの版。nil なら置いていない
+	name       string
+	backup     string      // 退けた VM の版。"" なら退けていない
+	removedDir fs.FileMode // 消した VM の空のディレクトリの権限。0 なら消していない
+	placed     fs.FileInfo // 置いた取り込みの版。nil なら置いていない
 }
 
 // applyImport は、確かめ直したうえで、item を書き込む。VM の版は work へ移して残す。
@@ -535,10 +642,13 @@ func applyImport(ctx context.Context, root *os.File, work string, i int, item im
 	entry := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(item.name))
 	if info, err := os.Lstat(entry); err == nil {
 		if info.IsDir() {
-			// 中身は同じ取り込みで消してある。空でなければ失敗する。
+			// 中身は同じ取り込みで消してあり、空になったディレクトリは片付けてある。
+			// 残っているのは、もともと空のディレクトリ。戻せるよう権限を覚えておく。
+			// 空でなければ失敗する。
 			if err := syscall.Rmdir(entry); err != nil {
 				return p, err
 			}
+			p.removedDir = info.Mode().Perm() | fs.ModeDir
 		} else {
 			if err := os.Rename(entry, backup); err != nil {
 				return p, err
@@ -560,6 +670,9 @@ func applyImport(ctx context.Context, root *os.File, work string, i int, item im
 		}
 	} else if err := os.Chmod(source, fs.FileMode(archivedMode(item.executable))); err != nil {
 		return p, err
+	}
+	if importBeforePlace != nil {
+		importBeforePlace(item.name, source)
 	}
 	// 退けた後に同じ名前を作られていたら、上書きせずに失敗する。
 	if err := os.Link(source, entry); err != nil {
@@ -585,7 +698,11 @@ func rollbackImport(root *os.File, applied []importPlacement) error {
 				continue // VM の版は退避先に残す
 			}
 		}
-		if p.backup == "" {
+		if p.backup == "" && p.removedDir == 0 {
+			if p.placed == nil {
+				// 置く前に失敗した。親を作っていれば片付ける。
+				pruneCreatedParents(root, p.name)
+			}
 			continue
 		}
 		parent, err := mirrorParent(root, p.name, true)
@@ -594,7 +711,13 @@ func rollbackImport(root *os.File, applied []importPlacement) error {
 			continue
 		}
 		entry := fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), path.Base(p.name))
-		if err := os.Link(p.backup, entry); err != nil {
+		if p.removedDir != 0 {
+			if err := os.Mkdir(entry, p.removedDir.Perm()); err != nil {
+				errs = append(errs, fmt.Errorf("restore directory %q: %w", p.name, err))
+			} else if err := os.Chmod(entry, p.removedDir.Perm()); err != nil {
+				errs = append(errs, fmt.Errorf("restore directory %q: %w", p.name, err))
+			}
+		} else if err := os.Link(p.backup, entry); err != nil {
 			errs = append(errs, fmt.Errorf("restore %q: %w", p.name, err))
 		} else {
 			os.Remove(p.backup)
@@ -604,6 +727,19 @@ func rollbackImport(root *os.File, applied []importPlacement) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// pruneCreatedParents は、name の親のうち、空のディレクトリを片付ける。空で
+// なければ消さない。
+func pruneCreatedParents(root *os.File, name string) {
+	parent, err := mirrorParent(root, name, false)
+	if err != nil {
+		return
+	}
+	if parent != root {
+		defer parent.Close()
+	}
+	pruneEmptyParents(root, name, parent)
 }
 
 func removePlaced(root *os.File, p importPlacement) error {
@@ -625,7 +761,7 @@ func removePlaced(root *os.File, p importPlacement) error {
 	if err := os.Remove(entry); err != nil {
 		return err
 	}
-	if p.backup == "" {
+	if p.backup == "" && p.removedDir == 0 {
 		pruneEmptyParents(root, p.name, parent)
 	}
 	return nil
@@ -657,18 +793,15 @@ func checkoutHasVersion(ctx context.Context, root *os.File, name, expect string)
 	return importVersion(current) == expect
 }
 
-// ProtectImported は、取り込んだ版を VM のリポジトリの HEAD にコミットし、
+// protectImport は、取り込んだ版を VM のリポジトリの HEAD にコミットし、
 // インデックスのそのパスも同じ版にする。エージェントが git checkout などで
 // 作業ツリーを HEAD やインデックスに戻しても、取り込んだ手元の編集を戻さない
 // ようにする。エージェントがステージした変更のあるパスは、エージェントのものと
 // して残す。baseline は終了時のパッチの基準で、Git の gc が消さないよう参照に
-// 置く。失敗したら HEAD を元に戻すので、同じ records でやり直せる。
-func ProtectImported(ctx context.Context, checkout, baseline string, records []ImportRecord, log io.Writer) error {
+// 置く。失敗したら HEAD を元に戻す。index は使い捨ての一時インデックス。
+func protectImport(ctx context.Context, checkout, baseline string, records []importRecord, index string, log io.Writer) error {
 	if err := runGit(ctx, checkout, nil, log, log, "update-ref", "refs/avi/baseline", baseline); err != nil {
 		return fmt.Errorf("record the VM baseline: %w", err)
-	}
-	if len(records) == 0 {
-		return nil
 	}
 	head, err := gitOutput(ctx, checkout, log, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
@@ -678,10 +811,10 @@ func ProtectImported(ctx context.Context, checkout, baseline string, records []I
 	if err != nil {
 		return fmt.Errorf("list staged VM changes: %w", err)
 	}
-	var kept []ImportRecord
+	var kept []importRecord
 	for _, r := range records {
-		if staged.conflicts(r.Path) {
-			fmt.Fprintf(log, "keep the staged VM change to %q instead of the imported host version\n", r.Path)
+		if staged.conflicts(r.path) {
+			fmt.Fprintf(log, "keep the staged VM change to %q instead of the imported host version\n", r.path)
 			continue
 		}
 		kept = append(kept, r)
@@ -689,12 +822,6 @@ func ProtectImported(ctx context.Context, checkout, baseline string, records []I
 	if len(kept) == 0 {
 		return nil
 	}
-	work, err := os.MkdirTemp(filepath.Dir(checkout), "avi-protect-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(work)
-	index := filepath.Join(work, "index")
 	tree, err := treeWith(ctx, checkout, index, head, kept, log)
 	if err != nil {
 		return fmt.Errorf("commit imported host changes in the VM: %w", err)
@@ -718,8 +845,6 @@ func ProtectImported(ctx context.Context, checkout, baseline string, records []I
 	if err := runGitInput(ctx, checkout, nil, indexInfo(kept), log, log, "update-index", "-z", "--index-info"); err != nil {
 		err = fmt.Errorf("record imported host changes in the VM index: %w", err)
 		if commit != "" {
-			// HEAD だけが進むと、インデックスの古い版が、取り込んだ版を戻すステージ済みの
-			// 変更に見える。
 			if undo := runGit(context.WithoutCancel(ctx), checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
 				"update-ref", "-m", "Avi: undo import commit", "HEAD", head, commit); undo != nil {
 				err = errors.Join(err, fmt.Errorf("restore the VM HEAD: %w", undo))

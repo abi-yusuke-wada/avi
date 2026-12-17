@@ -35,9 +35,6 @@ type guest struct {
 	// diskSync は、最後に始めたディスクへの書き出し。終わるまで次を始めない。
 	diskSync  *diskSync
 	processes guestProcesses
-	// unprotected は、取り込んだのに、まだ VM の HEAD とインデックスに記録できて
-	// いない版。次のコマンドの前にやり直す。
-	unprotected []gitjob.ImportRecord
 }
 
 // guestProcesses は、コマンドが残したプロセスの扱い。テストでは空にする。
@@ -46,7 +43,7 @@ type guestProcesses struct {
 	stop func() error
 	// pause は、手元の変更を取り込む間、コマンドが残したプロセスを一時停止する。
 	// writing は、それらが書き込み用に開いているファイルかを返す。nil なら止めない。
-	pause func() (resume func(), writing func(fs.FileInfo) bool, err error)
+	pause func(ctx context.Context) (resume func(), writing func(fs.FileInfo) bool, err error)
 }
 
 // diskSync は、別の goroutine で行うディスクへの書き出し。err は done が
@@ -168,20 +165,22 @@ func serveGuest(ctx context.Context, port io.ReadWriteCloser, log io.Writer, pro
 		// アーカイブは、フレームを読む goroutine で受け取る。ディスクに置いた後は、
 		// コマンドの実行中に取り消しのフレームを読める。
 		var archive string
-		if request.Operation == "verify" {
+		if request.Operation == "verify" || request.Operation == "import" {
+			// 保存だけが失敗したら、残りのチャンクを読み切ってエラーを応答し、同じ
+			// 接続で次の要求を受け付ける。
 			var localErr error
 			archive, localErr, err = receiveVerifyArchive(port, g.root, request.Size)
 			if err != nil {
-				return fmt.Errorf("read verification upload: %w", errors.Join(err, localErr))
+				return fmt.Errorf("read %s upload: %w", request.Operation, errors.Join(err, localErr))
 			}
 			if localErr != nil {
-				err := writeFrame(port, frame{Operation: "verify", ExitCode: -1, Error: localErr.Error()}, nil)
+				err := writeFrame(port, frame{Operation: request.Operation, ExitCode: -1, Error: localErr.Error()}, nil)
 				if err != nil {
-					return fmt.Errorf("report verification upload failure: %w", err)
+					return fmt.Errorf("report %s upload failure: %w", request.Operation, err)
 				}
 				continue
 			}
-		} else if request.Operation == "load" || request.Operation == "import" {
+		} else if request.Operation == "load" {
 			archive, err = receiveArchive(port, g.root, request.Size)
 			if err != nil {
 				return err
@@ -190,7 +189,7 @@ func serveGuest(ctx context.Context, port io.ReadWriteCloser, log io.Writer, pro
 			return fmt.Errorf("unexpected request body for %q", request.Operation)
 		}
 		// スナップショットも別の goroutine で作って送り、その間に cancel を読む。
-		if request.Operation == "run" || request.Operation == "verify" || request.Operation == "snapshot" {
+		if request.Operation == "run" || request.Operation == "verify" || request.Operation == "import" || request.Operation == "snapshot" {
 			commandCtx, cancel := context.WithCancel(ctx)
 			cancelCommand = cancel
 			commandDone = make(chan error, 1)
@@ -243,26 +242,17 @@ func (g *guest) handle(ctx context.Context, port io.ReadWriter, request frame, a
 		err = g.load(ctx, archive, request.Flake)
 	case "import":
 		var result gitjob.ImportResult
-		var protectErr error
-		if result, protectErr, err = g.importHost(ctx, archive); err == nil {
+		if result, err = g.importHost(ctx, archive); err == nil {
 			refused := encodeRefused(result.Refused)
 			response.Size = int64(len(refused) + len(result.Patch))
 			body = io.MultiReader(bytes.NewReader(refused), bytes.NewReader(result.Patch))
 			response.PatchOmitted = result.PatchOmitted
-			if protectErr != nil {
-				response.GitError = limitNotice(protectErr.Error())
-			}
 		}
 	case "run", "verify":
 		var output []byte
 		if request.Operation == "verify" {
 			output, response.ExitCode, err = g.verify(ctx, archive, request.Command)
 		} else {
-			if len(g.unprotected) != 0 {
-				if err := g.protectPaused(ctx); err != nil {
-					response.Notice = limitNotice(fmt.Sprintf("Avi still could not commit the host changes it imported earlier in the VM repository, so Git commands that restore files, such as git checkout or git stash, could revert them: %v", err))
-				}
-			}
 			output, response.ExitCode, err = g.run(ctx, g.checkout, request.Command)
 			// ホストが編集を回収できずに終わると、VM のディスクだけが残る。
 			// コマンドの編集をそのディスクに書き出してから応答する。
@@ -340,73 +330,60 @@ func (g *guest) load(ctx context.Context, archive, flake string) error {
 
 // importHost は、ホストが送った手元の変更を作業ツリーに書き込み、終了時の
 // パッチの基準を、取り込んだ版を含むコミットに進める。その間、コマンドが残した
-// プロセスは止めておく。取り込んだ版を VM の HEAD とインデックスに記録できな
-// かった理由は protectErr で返し、次のコマンドの前にやり直す。
-func (g *guest) importHost(ctx context.Context, archive string) (result gitjob.ImportResult, protectErr, err error) {
+// プロセスは止めておく。
+func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportResult, error) {
 	if g.baseline == "" {
-		return result, nil, errors.New("load a repository snapshot before importing host changes")
+		return gitjob.ImportResult{}, errors.New("load a repository snapshot before importing host changes")
 	}
-	resume, writing, err := g.pause()
+	resume, writing, err := g.pause(ctx)
 	if err != nil {
-		return result, nil, err
+		return gitjob.ImportResult{}, err
 	}
 	defer resume()
-	result, err = gitjob.ImportHostChanges(ctx, g.checkout, g.baseline, archive, gitjob.ImportOptions{Writing: writing, PatchLimit: maxPatch}, g.log)
+	result, err := gitjob.ImportHostChanges(ctx, g.checkout, g.baseline, archive, gitjob.ImportOptions{Writing: writing, PatchLimit: maxPatch}, g.log)
 	if err != nil {
-		return result, nil, err
+		return result, err
 	}
 	g.baseline = result.Baseline
 	// 受領済みの一覧がまだなければ、スナップショットは基準のコミットから一覧を
 	// 作る。新しい基準には書き込んだパスが入っている。一覧があれば、無視対象でも
 	// 次のスナップショットに入るよう、書き込んだパスを足す。
+	// 削除したパスは、共有済みの一覧から外す。後でコマンドが同じ名前の無視対象の
+	// ファイルを作っても、共有していたものとして送らない。
 	if g.published != nil {
-		known := make(map[string]bool, len(g.published))
-		for _, name := range g.published {
-			known[name] = true
+		removed := make(map[string]bool, len(result.Removed))
+		for _, name := range result.Removed {
+			removed[name] = true
 		}
+		known := make(map[string]bool, len(g.published))
+		kept := make([]string, 0, len(g.published))
+		for _, name := range g.published {
+			if !removed[name] && !known[name] {
+				known[name] = true
+				kept = append(kept, name)
+			}
+		}
+		g.published = kept
 		for _, name := range result.Imported {
 			if !known[name] {
+				known[name] = true
 				g.published = append(g.published, name)
 			}
 		}
 	}
-	g.unprotected = append(g.unprotected, result.Records...)
-	if len(g.unprotected) != 0 {
-		protectErr = g.protect(ctx)
-	}
-	return result, protectErr, nil
+	return result, nil
 }
 
 // pause は、コマンドが残したプロセスを一時停止する。止める手段がなければ何もしない。
-func (g *guest) pause() (resume func(), writing func(fs.FileInfo) bool, err error) {
+func (g *guest) pause(ctx context.Context) (resume func(), writing func(fs.FileInfo) bool, err error) {
 	if g.processes.pause == nil {
 		return func() {}, nil, nil
 	}
-	resume, writing, err = g.processes.pause()
+	resume, writing, err = g.processes.pause(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pause command processes: %w", err)
 	}
 	return resume, writing, nil
-}
-
-// protect は、取り込んだ版を VM の HEAD とインデックスに記録する。失敗したら
-// 次の機会にやり直す。エージェントの Git と重ならないよう、プロセスは止めておくこと。
-func (g *guest) protect(ctx context.Context) error {
-	if err := gitjob.ProtectImported(ctx, g.checkout, g.baseline, g.unprotected, g.log); err != nil {
-		return err
-	}
-	g.unprotected = nil
-	return nil
-}
-
-// protectPaused は、プロセスを止めて protect をやり直す。
-func (g *guest) protectPaused(ctx context.Context) error {
-	resume, _, err := g.pause()
-	if err != nil {
-		return err
-	}
-	defer resume()
-	return g.protect(ctx)
 }
 
 func (g *guest) verify(ctx context.Context, archive, command string) (output []byte, code int, err error) {
@@ -766,8 +743,9 @@ func stopOwnProcesses() error {
 // pauseOwnProcesses は、ワーカーと同じユーザーのほかのプロセス（コマンドが残した
 // もの）を SIGSTOP で一時停止し、それらが書き込み用に開いている通常ファイルを
 // 調べる。resume は、止めたプロセスを再開する。もともと止まっていたプロセスは
-// 再開しない。ワーカーだけが VM の中で使う。
-func pauseOwnProcesses() (resume func(), writing func(fs.FileInfo) bool, err error) {
+// 再開しない。開いているファイルを調べられないプロセスがあれば、再開して
+// エラーを返す。ワーカーだけが VM の中で使う。
+func pauseOwnProcesses(ctx context.Context) (resume func(), writing func(fs.FileInfo) bool, err error) {
 	if os.Geteuid() == 0 {
 		return nil, nil, errors.New("refusing to pause every process as root")
 	}
@@ -811,6 +789,9 @@ func pauseOwnProcesses() (resume func(), writing func(fs.FileInfo) bool, err err
 		if time.Now().After(deadline) {
 			return fail(fmt.Errorf("%d command processes did not pause", running))
 		}
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	open := make(map[[2]uint64]bool)
@@ -819,7 +800,8 @@ func pauseOwnProcesses() (resume func(), writing func(fs.FileInfo) bool, err err
 			continue
 		}
 		if err := writableFiles(pid, open); err != nil {
-			return fail(fmt.Errorf("inspect files open in process %d: %w", pid, err))
+			name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+			return fail(fmt.Errorf("inspect files open in process %d (%s): %w", pid, bytes.TrimSpace(name), err))
 		}
 	}
 	return resume, func(info fs.FileInfo) bool {
@@ -833,32 +815,41 @@ func stoppedState(state byte) bool {
 }
 
 // writableFiles は、プロセス pid が書き込み用に開いている通常ファイルを、
-// デバイスと inode の組で open に加える。
+// デバイスと inode の組で open に加える。gpg-agent などは自分をダンプ不可にして、
+// 開いているファイルを隠す。そうしたプロセスがあれば、書き込み中のファイルが
+// ないとは言えないので、エラーを返す。
 func writableFiles(pid int, open map[[2]uint64]bool) error {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil // 調べている間に終わった
 	}
-	if errors.Is(err, fs.ErrPermission) {
-		// gpg-agent などは自分をダンプ不可にして、開いているファイルを隠す。
-		// 作業ツリーに書き込むプロセスではないので、調べずに進める。
-		return nil
-	}
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		info, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%s", pid, entry.Name()))
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue // 調べている間に閉じた
 		}
+		if err != nil {
+			return err
+		}
 		flags, ok := fdFlags(info)
-		if !ok || flags&syscall.O_ACCMODE == syscall.O_RDONLY {
+		if !ok {
+			return fmt.Errorf("read the flags of file descriptor %s", entry.Name())
+		}
+		if flags&syscall.O_ACCMODE == syscall.O_RDONLY {
 			continue
 		}
 		file, err := os.Stat(filepath.Join(dir, entry.Name()))
-		if err != nil || !file.Mode().IsRegular() {
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !file.Mode().IsRegular() {
 			continue
 		}
 		if st, ok := file.Sys().(*syscall.Stat_t); ok {
@@ -895,41 +886,49 @@ func ownProcesses() ([]int, error) {
 	return pids, nil
 }
 
-// ownProcessStates は、このプロセスのほかに、同じ実効ユーザーで動いている
-// プロセスの状態（/proc/PID/stat の 3 番目の項目）を返す。
+// ownProcessStates は、このプロセスのほかに、ワーカーがシグナルを送れる（実ユーザー
+// か保存ユーザーがワーカーの実効ユーザーと同じ）プロセスの状態を返す。
+// /proc/PID/status から読むので、ダンプ不可にしたプロセスも含む。
 func ownProcessStates() (map[int]byte, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
 	}
-	self, uid := os.Getpid(), uint32(os.Geteuid())
+	self, uid := os.Getpid(), strconv.Itoa(os.Geteuid())
 	states := make(map[int]byte)
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
 		if err != nil || pid == self {
 			continue
 		}
-		info, err := os.Stat("/proc/" + entry.Name())
+		status, err := os.ReadFile("/proc/" + entry.Name() + "/status")
 		if err != nil {
 			continue // 調べている間に消えた
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uid {
-			continue
-		}
-		stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
-		if err != nil {
-			continue
-		}
-		// 括弧で囲んだプロセス名には、空白や括弧が入りうる。
-		end := bytes.LastIndexByte(stat, ')')
-		if end < 0 {
-			continue
-		}
-		if fields := strings.Fields(string(stat[end+1:])); len(fields) > 0 && len(fields[0]) == 1 {
-			states[pid] = fields[0][0]
+		if state, ok := processState(status, uid); ok {
+			states[pid] = state
 		}
 	}
 	return states, nil
+}
+
+// processState は、/proc/PID/status から、プロセスの状態を読む。実ユーザーも
+// 保存ユーザーも uid でなければ、ok は false。
+func processState(status []byte, uid string) (state byte, ok bool) {
+	var own bool
+	for _, line := range strings.Split(string(status), "\n") {
+		if value, found := strings.CutPrefix(line, "State:"); found {
+			if value = strings.TrimSpace(value); value != "" {
+				state = value[0]
+			}
+		} else if value, found := strings.CutPrefix(line, "Uid:"); found {
+			// 実、実効、保存、ファイルシステムの順。
+			if ids := strings.Fields(value); len(ids) == 4 {
+				own = ids[0] == uid || ids[2] == uid
+			}
+		}
+	}
+	return state, own && state != 0
 }
 
 // syncFilesystem は、dir があるファイルシステムの書き込みをディスクに反映する。

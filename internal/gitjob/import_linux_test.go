@@ -36,9 +36,6 @@ func (f *mirrorFixture) importHost(baseline *string, opts ImportOptions) (Import
 	if len(result.Refused) != len(imp.Changes) {
 		f.t.Fatalf("refused %v for %d changes", result.Refused, len(imp.Changes))
 	}
-	if err := ProtectImported(f.ctx, f.vm, result.Baseline, result.Records, io.Discard); err != nil {
-		f.t.Fatal(err)
-	}
 	f.mirror.FinishImport(imp, result.Refused)
 	*baseline = result.Baseline
 	var refused []string
@@ -80,8 +77,8 @@ func TestImportHostChanges(t *testing.T) {
 	}
 	imp.Close()
 	result, refused := f.importHost(&baseline, ImportOptions{})
-	if !slices.Equal(refused, []string{"both"}) || !slices.Equal(result.Imported, []string{"dir/deleted", "added/new", "edited"}) {
-		t.Fatalf("imported %q, refused %q", result.Imported, refused)
+	if !slices.Equal(refused, []string{"both"}) || !slices.Equal(result.Imported, []string{"added/new", "edited"}) || !slices.Equal(result.Removed, []string{"dir/deleted"}) {
+		t.Fatalf("imported %q, removed %q, refused %q", result.Imported, result.Removed, refused)
 	}
 	checkMirrorFile(t, f.vm, "edited", "host\n")
 	checkMirrorFile(t, f.vm, "added/new", "host\n")
@@ -207,9 +204,9 @@ func TestImportHostChangesHandlesTypesAndNestedCheckouts(t *testing.T) {
 	again.Close()
 }
 
-// エージェントがステージした変更のあるパスは、作業ツリーが記録と同じでも
-// 書き換えず、インデックスも変えない。ほかのプロセスが書き込み用に開いている
-// ファイルも書き換えない。
+// エージェントがステージした変更のあるパスは、作業ツリーには取り込むが、
+// インデックスと HEAD はエージェントのものとして残す。ほかのプロセスが書き込み用に
+// 開いているファイルは書き換えない。
 func TestImportHostChangesKeepsStagedAndOpenVMFiles(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "staged", "base\n")
@@ -230,16 +227,20 @@ func TestImportHostChangesKeepsStagedAndOpenVMFiles(t *testing.T) {
 	writing := func(info fs.FileInfo) bool { return os.SameFile(info, open) }
 
 	_, refused := f.importHost(&baseline, ImportOptions{Writing: writing})
-	if !slices.Equal(refused, []string{"open", "staged"}) {
+	if !slices.Equal(refused, []string{"open"}) {
 		t.Fatalf("refused %q", refused)
 	}
 	checkMirrorFile(t, f.vm, "free", "host\n")
+	checkMirrorFile(t, f.vm, "staged", "host\n")
 	checkMirrorFile(t, f.vm, "open", "base\n")
-	if got := f.vmGit("diff", "--cached", "--name-only"); got != "staged" {
-		t.Fatalf("staged VM changes after import: %q", got)
-	}
 	if got := f.vmGit("show", ":staged"); got != "VM staged" {
 		t.Fatalf("staged VM version after import: %q", got)
+	}
+	if got := f.vmGit("show", "HEAD:staged"); got != "base" {
+		t.Fatalf("HEAD version of the staged path after import: %q", got)
+	}
+	if got := f.vmGit("show", "HEAD:free"); got != "host" {
+		t.Fatalf("HEAD version after import: %q", got)
 	}
 }
 
@@ -295,43 +296,179 @@ func TestImportHostChangesOmitsLargePatch(t *testing.T) {
 	checkMirrorFile(t, f.vm, "a", strings.Repeat("host\n", 100))
 }
 
-// HEAD やインデックスを更新できなければ、HEAD を戻して失敗を返し、同じ版で
-// やり直せる。
-func TestProtectImportedRetriesAfterFailure(t *testing.T) {
+// HEAD やインデックスに記録できなければ、作業ツリーと HEAD を元に戻して失敗し、
+// 次の取り込みでやり直せる。
+func TestImportHostChangesRollsBackWhenGitFails(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "a", "base\n")
 	f.start()
 	baseline := f.vmGit("rev-parse", "HEAD")
 	writeMirrorFile(t, f.repo, "a", "host\n")
+	writeMirrorFile(t, f.repo, "new", "host\n")
 	imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer imp.Close()
-	result, err := ImportHostChanges(f.ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
 	lock := filepath.Join(f.vm, ".git", "index.lock")
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProtectImported(f.ctx, f.vm, result.Baseline, result.Records, io.Discard); err == nil {
-		t.Fatal("ProtectImported succeeded with a locked index")
+	result, err := ImportHostChanges(f.ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "restored") || result.Baseline != baseline {
+		t.Fatalf("import with a locked index: baseline %s, %v", result.Baseline, err)
+	}
+	checkMirrorFile(t, f.vm, "a", "base\n")
+	if _, err := os.Lstat(filepath.Join(f.vm, "new")); !os.IsNotExist(err) {
+		t.Fatalf("new file left after the failed import: %v", err)
 	}
 	if head := f.vmGit("rev-parse", "HEAD"); head != baseline {
-		t.Fatalf("HEAD moved to %s after the failed index update", head)
+		t.Fatalf("HEAD moved to %s after the failed import", head)
 	}
 	if err := syscall.Unlink(lock); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProtectImported(f.ctx, f.vm, result.Baseline, result.Records, io.Discard); err != nil {
-		t.Fatal(err)
+	_, refused := f.importHost(&baseline, ImportOptions{})
+	if len(refused) != 0 {
+		t.Fatalf("refused %q", refused)
 	}
 	if got := f.vmGit("show", "HEAD:a"); got != "host" {
 		t.Fatalf("HEAD has %q", got)
 	}
 	if status := f.vmGit("status", "--porcelain"); status != "" {
 		t.Fatalf("VM git status: %q", status)
+	}
+}
+
+// 取り込んだ版は git add と同じく .gitattributes の正規化を通して記録するので、
+// VM で触らなければ終了時のパッチに出ない。
+func TestImportHostChangesNormalizesLikeGitAdd(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt text eol=lf\n")
+	writeMirrorFile(t, f.repo, "f.txt", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.repo, "f.txt", "host\r\nline\r\n")
+	f.importHost(&baseline, ImportOptions{})
+	checkMirrorFile(t, f.vm, "f.txt", "host\r\nline\r\n")
+	var diff strings.Builder
+	if err := Diff(f.ctx, f.vm, "", baseline, &diff, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if diff.Len() != 0 {
+		t.Fatalf("VM patch after importing a CRLF file:\n%s", diff.String())
+	}
+	if status := f.vmGit("status", "--porcelain"); status != "" {
+		t.Fatalf("VM git status: %q", status)
+	}
+	// 属性のないファイルも、core.autocrlf が有効なら同じく正規化する。
+	f.vmGit("config", "core.autocrlf", "input")
+	writeMirrorFile(t, f.repo, "plain.dat", "host\r\n")
+	f.importHost(&baseline, ImportOptions{})
+	if got := f.vmGit("cat-file", "-p", "HEAD:plain.dat"); got != "host" {
+		t.Fatalf("recorded %q with core.autocrlf", got)
+	}
+	if status := f.vmGit("status", "--porcelain"); status != "" {
+		t.Fatalf("VM git status with core.autocrlf: %q", status)
+	}
+}
+
+// 手元でディレクトリをファイルに置き換えても、VM のそのディレクトリに消さない
+// 子ディレクトリ（空のものも）があれば、そのパスだけを取り込まない。ほかの
+// 変更は取り込む。
+func TestImportHostChangesRefusesDirectoryWithLeftoverSubdirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "p/a", "base\n")
+	writeMirrorFile(t, f.repo, "other", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	if err := os.Mkdir(filepath.Join(f.vm, "p", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(f.repo, "p")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "p", "file\n")
+	writeMirrorFile(t, f.repo, "other", "host\n")
+	_, refused := f.importHost(&baseline, ImportOptions{})
+	if !slices.Equal(refused, []string{"p"}) {
+		t.Fatalf("refused %q", refused)
+	}
+	checkMirrorFile(t, f.vm, "other", "host\n")
+}
+
+// ファイルをディレクトリに置き換える途中で失敗しても、取り込みが作った
+// ディレクトリを片付けて、元のファイルを戻す。
+func TestImportHostChangesRestoresFileReplacedByDirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "f", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	if err := os.Remove(filepath.Join(f.repo, "f")); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "f/inner", "host\n")
+	imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	importBeforePlace = func(name, source string) {
+		if name == "f/inner" {
+			os.Remove(source)
+		}
+	}
+	defer func() { importBeforePlace = nil }()
+	if _, err := ImportHostChanges(f.ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard); err == nil || !strings.Contains(err.Error(), "restored") {
+		t.Fatalf("import: %v", err)
+	}
+	checkMirrorFile(t, f.vm, "f", "base\n")
+}
+
+// 手元で加えたファイルの名前に VM の空のディレクトリがあれば、書き込むときに
+// 消す。途中で失敗したら作り直す。
+func TestImportHostChangesRestoresEmptyDirectory(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "base", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	if err := os.Mkdir(filepath.Join(f.vm, "p"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeMirrorFile(t, f.repo, "p", "host\n")
+	writeMirrorFile(t, f.repo, "q", "host\n")
+	imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	importBeforePlace = func(name, source string) {
+		if name == "q" {
+			os.Remove(source)
+		}
+	}
+	defer func() { importBeforePlace = nil }()
+	if _, err := ImportHostChanges(f.ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard); err == nil || !strings.Contains(err.Error(), "restored") {
+		t.Fatalf("import: %v", err)
+	}
+	info, err := os.Lstat(filepath.Join(f.vm, "p"))
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o750 {
+		t.Fatalf("VM directory after the failed import: %v, %v", info, err)
+	}
+	importBeforePlace = nil
+	f.importHost(&baseline, ImportOptions{})
+	checkMirrorFile(t, f.vm, "p", "host\n")
+}
+
+// 差分は上限まで持ち、超えたら捨てる。
+func TestLimitedBuffer(t *testing.T) {
+	b := &limitedBuffer{limit: 8}
+	for _, chunk := range []string{"1234", "5678", "9"} {
+		if n, err := b.Write([]byte(chunk)); err != nil || n != len(chunk) {
+			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
+		}
+	}
+	if !b.overflow || b.buf.Len() != 0 {
+		t.Fatalf("overflow %v, kept %d bytes", b.overflow, b.buf.Len())
 	}
 }

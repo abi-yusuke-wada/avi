@@ -703,7 +703,6 @@ func TestFileDigestHonorsCancellation(t *testing.T) {
 type checkoutTestGuest struct {
 	vm, baseline string
 	run          func(vm string) vmproto.Result
-	gitError     string // 空でなければ、HEAD への記録に失敗したことにする
 }
 
 func (g *checkoutTestGuest) Run(context.Context, string) (vmproto.Result, error) {
@@ -736,11 +735,7 @@ func (g *checkoutTestGuest) Import(ctx context.Context, archive string, _ int) (
 		return vmproto.ImportResult{}, err
 	}
 	g.baseline = result.Baseline
-	imported := vmproto.ImportResult{Refused: result.Refused, Patch: result.Patch, GitError: g.gitError}
-	if g.gitError == "" {
-		err = gitjob.ProtectImported(ctx, g.vm, g.baseline, result.Records, io.Discard)
-	}
-	return imported, err
+	return vmproto.ImportResult{Refused: result.Refused, Patch: result.Patch}, nil
 }
 
 // コマンドの前に、手元だけで変えたファイルを VM に取り込み、コマンドはその版を
@@ -845,7 +840,7 @@ func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guest := &checkoutTestGuest{vm: vm, baseline: baseline, gitError: "index.lock exists", run: func(string) vmproto.Result { return vmproto.Result{} }}
+	guest := &checkoutTestGuest{vm: vm, baseline: baseline, run: func(string) vmproto.Result { return vmproto.Result{} }}
 	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
 	// 書き込み先の空きがない。
 	patchPath := filepath.Join(out, "host-imports.patch")
@@ -859,13 +854,10 @@ func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`imported the user's host changes into the VM: "a.txt" (edited)`, "could not commit them in the VM repository", "index.lock exists", "could not record the imported host changes in host-imports.patch"} {
+	for _, want := range []string{`committed them in the VM repository: "a.txt" (edited)`, "could not record the imported host changes in host-imports.patch"} {
 		if !strings.Contains(result.Output, want) {
 			t.Fatalf("output lacks %q: %q", want, result.Output)
 		}
-	}
-	if strings.Contains(result.Output, "committed them") {
-		t.Fatalf("output claims the import was committed: %q", result.Output)
 	}
 	if err := os.Remove(patchPath); err != nil {
 		t.Fatal(err)

@@ -389,8 +389,9 @@ func TestMirrorKeepsConflictUnderVMNestedRepository(t *testing.T) {
 	}
 	checkMirrorFile(t, f.repo, "module/previous", "host")
 	base := f.mirror.base["module/previous"]
-	if pending, _, err := f.mirror.Resolve(f.ctx, archive, "module/previous", true); err != nil || len(pending) != 0 || f.mirror.HasConflicts() {
-		t.Fatalf("keeping the host version under a held path: pending = %q, error = %v", pending, err)
+	// VM はこのパスへの取り込みを断るので、VM の版が残ることを伝える。
+	if pending, notice, err := f.mirror.Resolve(f.ctx, archive, "module/previous", true); err != nil || len(pending) != 0 || f.mirror.HasConflicts() || !strings.Contains(notice, "VM keeps its version") {
+		t.Fatalf("keeping the host version under a held path: pending = %q, notice = %q, error = %v", pending, notice, err)
 	}
 	if f.mirror.base["module/previous"] != base {
 		t.Fatal("recorded the held VM version as accepted")

@@ -55,9 +55,6 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	held, notice, publishErr := w.publish(publishCtx)
-	if result.Notice != "" {
-		result.Output += "\n" + result.Notice + "\n"
-	}
 	result.Output += imported + held + before + notice
 	return result, errors.Join(err, publishErr)
 }
@@ -77,7 +74,7 @@ func (w *liveWorktree) importHost(ctx context.Context) string {
 	defer imp.Close()
 	result, err := w.guest.Import(ctx, imp.Archive, len(imp.Changes))
 	if err != nil {
-		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command: %v\n", err) + w.saveImports()
+		return fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command, and tries again before the next command: %v\n", err) + w.saveImports()
 	}
 	w.mirror.FinishImport(imp, result.Refused)
 	w.unsavedImports = append(w.unsavedImports, result.Patch...)
@@ -132,15 +129,11 @@ func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string
 		}
 	}
 	var note string
-	switch {
-	case len(imported) == 0:
-	case result.GitError == "":
+	if len(imported) != 0 {
 		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM and committed them in the VM repository: %s. Read these files again before editing them.\n", strings.Join(imported, ", "))
-	default:
-		note += fmt.Sprintf("\nBefore this command, Avi imported the user's host changes into the VM: %s. Read these files again before editing them. Avi could not commit them in the VM repository, so Git commands that restore files, such as git checkout or git stash, could revert them; Avi tries again before the next command: %s\n", strings.Join(imported, ", "), result.GitError)
 	}
 	if len(refused) != 0 {
-		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM changed or staged these paths too, or a process still has them open for writing. Avi reports a conflict after the command if both sides changed a file.\n", shortList(refused))
+		note += fmt.Sprintf("\nAvi did not import the user's host changes to %s: the VM changed these paths too, has them in a submodule or nested repository, or a process still has them open for writing. Avi reports a conflict after the command if both sides changed a file.\n", shortList(refused))
 	}
 	return note
 }
@@ -256,11 +249,13 @@ func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, 
 		return vmproto.Result{Output: review + noticeNote(applied)}, errors.Join(resolveErr, reviewErr)
 	}
 	message := fmt.Sprintf("Resolved %q.", path)
+	// 手元の版を選んだときの notice は、VM が入れ子のリポジトリなどに持っていて、
+	// VM の版をそのまま残すことを表す。
 	switch {
-	case keepHost && w.mirror.Shared(path):
-		message += " Avi imports the host version into the VM before the next command."
-	case keepHost:
+	case keepHost && !w.mirror.Shared(path):
 		message += " The VM keeps its version: the session excludes this path from sync."
+	case keepHost && notice == "":
+		message += " Avi imports the host version into the VM before the next command."
 	}
 	// 反映はできている。退避した版の場所などを、解決の結果と一緒に伝える。
 	for _, n := range []string{notice, applied} {
