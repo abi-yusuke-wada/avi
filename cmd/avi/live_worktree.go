@@ -35,6 +35,8 @@ type liveWorktree struct {
 	// unsavedImports は、host-imports.patch に書けなかった取り込みの差分。次の
 	// 取り込みと終了時に書き直す。
 	unsavedImports []byte
+	// savedImports は、host-imports.patch のうち、書けたと確かめた先頭の長さ。
+	savedImports int64
 	// keepDisk は、取り込みに失敗した VM が書き換えた版を元に戻せず、VM の
 	// ディスクにだけ残したことを表す。終了時に VM のディスクを残す。
 	keepDisk bool
@@ -125,20 +127,21 @@ func (w *liveWorktree) flushImports() error {
 	if len(w.unsavedImports) == 0 {
 		return nil
 	}
-	f, err := os.OpenFile(filepath.Join(w.out, "host-imports.patch"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(filepath.Join(w.out, "host-imports.patch"), os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
-	info, err := f.Stat()
+	// 前に失敗した書き込みが残したかもしれないバイトを、書けたと確かめた長さ
+	// まで切り詰めてから書く。切り詰められなければ書かない。同じ差分を二重に
+	// 書いたり、途中までの差分の後ろに書いたりしないようにする。
+	err = f.Truncate(w.savedImports)
 	if err == nil {
-		_, err = f.Write(w.unsavedImports)
-		if err != nil {
-			err = errors.Join(err, f.Truncate(info.Size()))
-		}
+		_, err = f.WriteAt(w.unsavedImports, w.savedImports)
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
+	w.savedImports += int64(len(w.unsavedImports))
 	w.unsavedImports = nil
 	return nil
 }

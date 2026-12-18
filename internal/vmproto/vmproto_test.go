@@ -1612,7 +1612,8 @@ func TestWritableFiles(t *testing.T) {
 		t.Fatalf("writable files: written %v, read %v", open[key(written)], open[key(read)])
 	}
 
-	// 記述子を閉じても、書き込み用に共有で割り当てたファイルは数える。
+	// 記述子を閉じても、書き込み用に開いて共有で割り当てたファイルは数える。
+	// 今は読み取りだけの割り当てでも、mprotect で書き込めるようにできる。
 	mapped, err := os.Create(filepath.Join(dir, "mapped"))
 	if err != nil {
 		t.Fatal(err)
@@ -1621,18 +1622,33 @@ func TestWritableFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	mappedKey := key(mapped)
-	region, err := syscall.Mmap(int(mapped.Fd()), 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	region, err := syscall.Mmap(int(mapped.Fd()), 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer syscall.Munmap(region)
 	mapped.Close()
+	// 読み取り用に開いたファイルの共有の割り当ては、書き込めるようにできない。
+	if err := os.WriteFile(filepath.Join(dir, "shared-read"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sharedRead, err := os.Open(filepath.Join(dir, "shared-read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedReadKey := key(sharedRead)
+	readRegion, err := syscall.Mmap(int(sharedRead.Fd()), 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(readRegion)
+	sharedRead.Close()
 	open = make(map[[2]uint64]bool)
 	if err := writableFiles(os.Getpid(), open); err != nil {
 		t.Fatal(err)
 	}
-	if !open[mappedKey] {
-		t.Fatal("a file mapped for shared writing is not counted")
+	if !open[mappedKey] || open[sharedReadKey] {
+		t.Fatalf("shared mappings: writable file %v, read-only file %v", open[mappedKey], open[sharedReadKey])
 	}
 }
 

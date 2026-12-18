@@ -952,8 +952,21 @@ func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
 	if result, err := w.Run(ctx, "second"); err != nil || strings.Contains(result.Output, "host-imports.patch") {
 		t.Fatalf("second run: %q, %v", result.Output, err)
 	}
-	if patch, err := os.ReadFile(patchPath); err != nil || !strings.Contains(string(patch), "+host") {
-		t.Fatalf("host-imports.patch: %q, %v", patch, err)
+	saved, err := os.ReadFile(patchPath)
+	if err != nil || !strings.Contains(string(saved), "+host") {
+		t.Fatalf("host-imports.patch: %q, %v", saved, err)
+	}
+	// 失敗した書き込みが残したバイトは、次に書く前に切り詰める。同じ差分を
+	// 二重に書かない。
+	w.unsavedImports = []byte("pending\n")
+	if err := os.WriteFile(patchPath, append(slices.Clip(saved), "pending\npart"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.flushImports(); err != nil {
+		t.Fatal(err)
+	}
+	if patch, err := os.ReadFile(patchPath); err != nil || string(patch) != string(saved)+"pending\n" {
+		t.Fatalf("host-imports.patch after retry: %q, %v", patch, err)
 	}
 }
 

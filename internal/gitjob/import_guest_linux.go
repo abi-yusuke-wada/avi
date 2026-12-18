@@ -118,7 +118,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	if err != nil {
 		return result, fmt.Errorf("read VM Git filters: %w", err)
 	}
-	ctx = withGitOptions(ctx, filters)
+	ctx = withGitConfig(ctx, filters)
 	staged, err := listStaged(ctx, checkout, log)
 	if err != nil {
 		return result, fmt.Errorf("list staged VM changes: %w", err)
@@ -321,9 +321,9 @@ func recordImport(ctx context.Context, checkout, work, baseline, worktreeBefore 
 }
 
 // disabledFilters は、チェックアウトのリポジトリの設定にある外部のフィルター
-// （filter.<名前>.clean など）を、すべて無効にする git の -c オプションを返す。
-// 改行の正規化など、Git の組み込みの変換は残る。
-func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([]string, error) {
+// （filter.<名前>.clean など）を、すべて無効にする設定を返す。改行の正規化など、
+// Git の組み込みの変換は残る。
+func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([][2]string, error) {
 	var out bytes.Buffer
 	err := runGit(ctx, checkout, nil, &out, log, "config", "--name-only", "-z", "--get-regexp", `^filter\.`)
 	var exit *exec.ExitError
@@ -334,7 +334,7 @@ func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([]str
 		return nil, err
 	}
 	seen := make(map[string]bool)
-	var options []string
+	var config [][2]string
 	for _, key := range strings.Split(out.String(), "\x00") {
 		name, ok := strings.CutPrefix(key, "filter.")
 		i := strings.LastIndexByte(name, '.')
@@ -343,11 +343,11 @@ func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([]str
 		}
 		name = name[:i]
 		seen[name] = true
-		for _, setting := range []string{"clean=", "smudge=", "process=", "required=false"} {
-			options = append(options, "-c", "filter."+name+"."+setting)
+		for _, setting := range [][2]string{{"clean", ""}, {"smudge", ""}, {"process", ""}, {"required", "false"}} {
+			config = append(config, [2]string{"filter." + name + "." + setting[0], setting[1]})
 		}
 	}
-	return options, nil
+	return config, nil
 }
 
 // changesAttributes は、取り込む項目に .gitattributes があるかを返す。

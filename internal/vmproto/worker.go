@@ -896,7 +896,7 @@ func writableFiles(pid int, open map[[2]uint64]bool) error {
 		}
 	}
 	// 記述子を閉じても、書き込み用の共有のメモリ割り当ては残る。
-	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps", pid))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -909,14 +909,34 @@ func writableFiles(pid int, open map[[2]uint64]bool) error {
 	return nil
 }
 
-// sharedWritableMappings は、/proc/PID/maps のうち、書き込み用の共有の割り当て
-// （「rw-s」など）のファイルを、デバイスと inode の組で返す。
-func sharedWritableMappings(maps []byte) [][2]uint64 {
+// sharedWritableMappings は、/proc/PID/smaps のうち、ファイルへ書き込める共有の
+// 割り当てのファイルを、デバイスと inode の組で返す。今は読み取りだけの割り当て
+// も、書き込み用に開いたファイルなら mprotect で書き込めるようにできるので、
+// 今の権限ではなく VmFlags の sh（書き込み用に開いたファイルの共有の割り当て）と
+// mw（書き込めるようにできる）で判断する。
+func sharedWritableMappings(smaps []byte) [][2]uint64 {
 	var keys [][2]uint64
-	for _, line := range strings.Split(string(maps), "\n") {
-		// アドレス、権限、オフセット、デバイス（16 進の主:副）、inode、パス名。
+	var current [2]uint64
+	mapped := false
+	for _, line := range strings.Split(string(smaps), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 5 || len(fields[1]) != 4 || fields[1][1] != 'w' || fields[1][3] != 's' {
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "VmFlags:" {
+			if mapped && slices.Contains(fields[1:], "sh") && slices.Contains(fields[1:], "mw") {
+				keys = append(keys, current)
+			}
+			mapped = false
+			continue
+		}
+		if strings.HasSuffix(fields[0], ":") {
+			continue // Size: などの行
+		}
+		// 割り当ての行。アドレス、権限、オフセット、デバイス（16 進の主:副）、
+		// inode、パス名。
+		mapped = false
+		if len(fields) < 5 {
 			continue
 		}
 		major, minor, ok := strings.Cut(fields[3], ":")
@@ -929,7 +949,7 @@ func sharedWritableMappings(maps []byte) [][2]uint64 {
 		if err1 != nil || err2 != nil || err3 != nil || ino == 0 {
 			continue
 		}
-		keys = append(keys, [2]uint64{makeDev(ma, mi), ino})
+		current, mapped = [2]uint64{makeDev(ma, mi), ino}, true
 	}
 	return keys
 }

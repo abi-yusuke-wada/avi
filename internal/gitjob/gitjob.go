@@ -125,15 +125,16 @@ func repositoryEnv(workdir, gitDir string) []string {
 	return []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workdir}
 }
 
-type gitOptionsKey struct{}
+type gitConfigKey struct{}
 
-// withGitOptions は、ctx で動かす Git のコマンドすべてに、options（-c など）を
-// 足す。
-func withGitOptions(ctx context.Context, options []string) context.Context {
-	if len(options) == 0 {
+// withGitConfig は、ctx で動かす Git のコマンドすべてに、設定 config（キーと値の
+// 組）を足す。環境変数でキーと値を分けて渡すので、-c と違い、キーに = を含んで
+// いても別のキーにならない。
+func withGitConfig(ctx context.Context, config [][2]string) context.Context {
+	if len(config) == 0 {
 		return ctx
 	}
-	return context.WithValue(ctx, gitOptionsKey{}, options)
+	return context.WithValue(ctx, gitConfigKey{}, config)
 }
 
 // runGit は、呼び出し元の GIT_ 変数を無視する。使う変数は env で渡す。
@@ -151,9 +152,6 @@ func runGitInput(ctx context.Context, dir string, env []string, stdin io.Reader,
 		"-c", "protocol.allow=never",
 		"-c", "protocol.file.allow=always",
 	}
-	if extra, ok := ctx.Value(gitOptionsKey{}).([]string); ok {
-		options = append(options, extra...)
-	}
 	cmd := exec.CommandContext(ctx, "git", append(options, args...)...)
 	cmd.Dir = dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
@@ -169,6 +167,12 @@ func runGitInput(ctx context.Context, dir string, env []string, stdin io.Reader,
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_NO_REPLACE_OBJECTS=1",
 	)
+	if config, ok := ctx.Value(gitConfigKey{}).([][2]string); ok {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(config)))
+		for i, setting := range config {
+			cmd.Env = append(cmd.Env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, setting[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, setting[1]))
+		}
+	}
 	cmd.Env = append(cmd.Env, env...)
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {

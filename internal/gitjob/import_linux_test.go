@@ -532,9 +532,13 @@ func TestImportHostChangesDoesNotRunVMFilters(t *testing.T) {
 	f.vmGit("config", "filter.agent.clean", "sh -c 'touch "+marker+"; cat'")
 	f.vmGit("config", "filter.agent.required", "true")
 	f.vmGit("config", "filter.my.tool.process", "sh -c 'touch "+marker+"; exit 1'")
+	// -c で渡すと、最初の = で別のキーに分かれてしまう名前。
+	f.vmGit("config", "filter.a=b.clean", "sh -c 'touch "+marker+"; cat'")
+	f.vmGit("config", "filter.a=b.required", "true")
 	writeMirrorFile(t, f.repo, "f.txt", "host\n")
 	writeMirrorFile(t, f.repo, "g.dat", "host\n")
-	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt filter=agent\n*.dat filter=my.tool\n")
+	writeMirrorFile(t, f.repo, "h.eq", "host\n")
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt filter=agent\n*.dat filter=my.tool\n*.eq filter=a=b\n")
 	if _, refused := f.importHost(&baseline, ImportOptions{}); len(refused) != 0 {
 		t.Fatalf("refused %q", refused)
 	}
