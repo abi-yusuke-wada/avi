@@ -41,7 +41,8 @@ type liveWorktree struct {
 }
 
 // errImportNotRestored は、取り込みに失敗した VM が書き換えた版を戻せなかった後の
-// コマンドを断る理由。VM のチェックアウトと Git の記録が食い違っているかもしれない。
+// コマンド、検証、競合の解決を断る理由。VM のチェックアウトと Git の記録が
+// 食い違っているかもしれない。
 var errImportNotRestored = errors.New("Avi stopped running VM commands because the VM could not restore its files after a failed import of the user's host changes; end the session, and Avi keeps the VM disk so the user can recover them")
 
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
@@ -170,6 +171,9 @@ func importNote(changes []gitjob.HostChange, result vmproto.ImportResult) string
 }
 
 func (w *liveWorktree) Verify(ctx context.Context, command string) (vmproto.Result, error) {
+	if w.keepDisk {
+		return vmproto.Result{ExitCode: -1}, errImportNotRestored
+	}
 	// 検証の前に取った VM のスナップショットは、アップロードが終わるまで成果物の
 	// ファイルシステムに置いておく。VM との接続が切れても、そこから取り戻せる。
 	guestArchive, err := w.guestSnapshot(ctx, w.out)
@@ -254,6 +258,9 @@ func fileDigest(ctx context.Context, path string) ([sha256.Size]byte, error) {
 }
 
 func (w *liveWorktree) Resolve(ctx context.Context, path string, keepHost bool, reviewID string) (vmproto.Result, error) {
+	if w.keepDisk {
+		return vmproto.Result{ExitCode: -1}, errImportNotRestored
+	}
 	if !w.mirror.HasConflicts() {
 		return vmproto.Result{}, fmt.Errorf("no pending conflict for %q", path)
 	}
@@ -383,6 +390,11 @@ func (w *liveWorktree) publishFinal(ctx context.Context) (captured bool, notice 
 	archive, err := w.guestSnapshot(ctx, w.out)
 	if err != nil {
 		return false, "", err
+	}
+	// 取り込みに失敗して版を戻せなかった VM の作業ツリーは、手元へ反映しない。
+	// 終了時の作業ファイルを成果物として残すだけにする。
+	if w.keepDisk {
+		return false, "", fmt.Errorf("Avi did not reflect the final VM worktree because the VM could not restore its files after a failed import of host changes; the final VM worktree is saved at %q", archive)
 	}
 	// VM がサブモジュールや入れ子のリポジトリとして保留したパスの中身は、
 	// スナップショットにない。VM のディスクにしか残らないので、取得できなかった

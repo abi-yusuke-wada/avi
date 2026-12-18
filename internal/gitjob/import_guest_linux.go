@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -109,6 +110,15 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		return result, err
 	}
 	defer root.Close()
+	// VM のリポジトリに設定された外部のフィルターは、取り込みの間は動かさない。
+	// ほかのプロセスを止めている間に、チェックアウトを書き換えられないように
+	// する。インデックスを書く Git のコマンドも、作業ツリーを読み直すときに
+	// フィルターを動かすので、取り込みのすべての Git のコマンドに設定を渡す。
+	filters, err := disabledFilters(ctx, checkout, log)
+	if err != nil {
+		return result, fmt.Errorf("read VM Git filters: %w", err)
+	}
+	ctx = withGitOptions(ctx, filters)
 	staged, err := listStaged(ctx, checkout, log)
 	if err != nil {
 		return result, fmt.Errorf("list staged VM changes: %w", err)
@@ -308,6 +318,36 @@ func recordImport(ctx context.Context, checkout, work, baseline, worktreeBefore 
 		return "", err
 	}
 	return next, nil
+}
+
+// disabledFilters は、チェックアウトのリポジトリの設定にある外部のフィルター
+// （filter.<名前>.clean など）を、すべて無効にする git の -c オプションを返す。
+// 改行の正規化など、Git の組み込みの変換は残る。
+func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([]string, error) {
+	var out bytes.Buffer
+	err := runGit(ctx, checkout, nil, &out, log, "config", "--name-only", "-z", "--get-regexp", `^filter\.`)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return nil, nil // 設定がない
+	}
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var options []string
+	for _, key := range strings.Split(out.String(), "\x00") {
+		name, ok := strings.CutPrefix(key, "filter.")
+		i := strings.LastIndexByte(name, '.')
+		if !ok || i <= 0 || seen[name[:i]] {
+			continue
+		}
+		name = name[:i]
+		seen[name] = true
+		for _, setting := range []string{"clean=", "smudge=", "process=", "required=false"} {
+			options = append(options, "-c", "filter."+name+"."+setting)
+		}
+	}
+	return options, nil
 }
 
 // changesAttributes は、取り込む項目に .gitattributes があるかを返す。

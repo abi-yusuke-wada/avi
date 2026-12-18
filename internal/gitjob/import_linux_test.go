@@ -521,6 +521,31 @@ func TestImportHostChangesStopsWritingAfterDeadline(t *testing.T) {
 	checkMirrorFile(t, f.vm, "b", "base\n")
 }
 
+// VM のリポジトリに設定された外部のフィルターは、取り込みの間は動かさない。
+func TestImportHostChangesDoesNotRunVMFilters(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt filter=agent\n")
+	writeMirrorFile(t, f.repo, "f.txt", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	marker := filepath.Join(t.TempDir(), "ran")
+	f.vmGit("config", "filter.agent.clean", "sh -c 'touch "+marker+"; cat'")
+	f.vmGit("config", "filter.agent.required", "true")
+	f.vmGit("config", "filter.my.tool.process", "sh -c 'touch "+marker+"; exit 1'")
+	writeMirrorFile(t, f.repo, "f.txt", "host\n")
+	writeMirrorFile(t, f.repo, "g.dat", "host\n")
+	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt filter=agent\n*.dat filter=my.tool\n")
+	if _, refused := f.importHost(&baseline, ImportOptions{}); len(refused) != 0 {
+		t.Fatalf("refused %q", refused)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("the VM filter ran during the import: %v", err)
+	}
+	if got := f.vmGit("cat-file", "-p", "HEAD:f.txt"); got != "host" {
+		t.Fatalf("HEAD has %q", got)
+	}
+}
+
 // ファイル名が多くても、git hash-object の引数を分けて、入力の順に ID を返す。
 func TestHashObjectsSplitsArguments(t *testing.T) {
 	f := newMirrorFixture(t)

@@ -783,6 +783,36 @@ func TestLiveWorktreeKeepsDiskWhenImportIsNotRestored(t *testing.T) {
 	if _, err := w.Run(ctx, "second"); !errors.Is(err, errImportNotRestored) || guest.calls != 0 || guest.imports != 1 {
 		t.Fatalf("later command: %v, ran %d commands and %d imports", err, guest.calls, guest.imports)
 	}
+	// 検証と競合の解決も断る。
+	guest.verify = func(string, string) (vmproto.Result, error) {
+		t.Fatal("verified after the VM could not restore its files")
+		return vmproto.Result{}, nil
+	}
+	if _, err := w.Verify(ctx, "true"); !errors.Is(err, errImportNotRestored) {
+		t.Fatalf("verify: %v", err)
+	}
+	if _, err := w.Resolve(ctx, "a.txt", true, "review"); !errors.Is(err, errImportNotRestored) {
+		t.Fatalf("resolve: %v", err)
+	}
+	// 終了時も、VM の作業ツリーを手元へ反映しない。
+	vm := t.TempDir()
+	fixtureGit(t, vm, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(vm, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vm, "vm-only.txt"), []byte("VM\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest.archive = filepath.Join(t.TempDir(), "vm.tar")
+	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if captured, _, err := w.publishFinal(ctx); captured || err == nil || !strings.Contains(err.Error(), "did not reflect") {
+		t.Fatalf("publish final: captured %v, %v", captured, err)
+	}
+	if _, err := os.Lstat(filepath.Join(host, "vm-only.txt")); !os.IsNotExist(err) {
+		t.Fatalf("reflected the VM worktree: %v", err)
+	}
 }
 
 // VM でステージした変更のために取り込まなかったパスは、ほかの理由と分けて伝える。

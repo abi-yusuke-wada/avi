@@ -125,6 +125,17 @@ func repositoryEnv(workdir, gitDir string) []string {
 	return []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + workdir}
 }
 
+type gitOptionsKey struct{}
+
+// withGitOptions は、ctx で動かす Git のコマンドすべてに、options（-c など）を
+// 足す。
+func withGitOptions(ctx context.Context, options []string) context.Context {
+	if len(options) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gitOptionsKey{}, options)
+}
+
 // runGit は、呼び出し元の GIT_ 変数を無視する。使う変数は env で渡す。
 func runGit(ctx context.Context, dir string, env []string, stdout, stderr io.Writer, args ...string) error {
 	return runGitInput(ctx, dir, env, nil, stdout, stderr, args...)
@@ -139,6 +150,9 @@ func runGitInput(ctx context.Context, dir string, env []string, stdin io.Reader,
 		"-c", "core.excludesFile=/dev/null",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.file.allow=always",
+	}
+	if extra, ok := ctx.Value(gitOptionsKey{}).([]string); ok {
+		options = append(options, extra...)
 	}
 	cmd := exec.CommandContext(ctx, "git", append(options, args...)...)
 	cmd.Dir = dir
