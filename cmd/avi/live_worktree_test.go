@@ -738,12 +738,19 @@ func (g *checkoutTestGuest) Import(ctx context.Context, archive string, _ int) (
 	return vmproto.ImportResult{Refused: result.Refused, Staged: result.Staged, Patch: result.Patch}, nil
 }
 
-// unrestoredTestGuest は、取り込みに失敗し、書き換えた VM の版を戻せなかったと
-// 応答する。
-type unrestoredTestGuest struct{ worktreeTestGuest }
+// unrestoredTestGuest は、最初の取り込みに失敗し、書き換えた VM の版を戻せな
+// かったと応答する。後の取り込みは、すべてを書き込まない。
+type unrestoredTestGuest struct {
+	worktreeTestGuest
+	imports int
+}
 
-func (unrestoredTestGuest) Import(context.Context, string, int) (vmproto.ImportResult, error) {
-	return vmproto.ImportResult{}, errors.Join(vmproto.ErrImportNotRestored, errors.New("guest import: restoring the VM versions failed"))
+func (g *unrestoredTestGuest) Import(ctx context.Context, archive string, entries int) (vmproto.ImportResult, error) {
+	g.imports++
+	if g.imports == 1 {
+		return vmproto.ImportResult{}, errors.Join(vmproto.ErrImportNotRestored, errors.New("guest import: restoring the VM versions failed"))
+	}
+	return g.worktreeTestGuest.Import(ctx, archive, entries)
 }
 
 // 取り込みに失敗した VM が版を戻せなかったら、終了時に VM のディスクを残す。
@@ -766,10 +773,15 @@ func TestLiveWorktreeKeepsDiskWhenImportIsNotRestored(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w := liveWorktree{guest: &unrestoredTestGuest{}, mirror: mirror, scratch: scratch, out: out}
-	note := w.importHost(ctx)
-	if !w.keepDisk || !strings.Contains(note, "remain only on the VM disk") {
-		t.Fatalf("keep disk %v, note %q", w.keepDisk, note)
+	guest := &unrestoredTestGuest{}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	// 食い違ったままの VM では、このコマンドも後のコマンドも実行しない。
+	result, err := w.Run(ctx, "first")
+	if !errors.Is(err, errImportNotRestored) || !w.keepDisk || !strings.Contains(result.Output, "remain only on the VM disk") {
+		t.Fatalf("keep disk %v, output %q, %v", w.keepDisk, result.Output, err)
+	}
+	if _, err := w.Run(ctx, "second"); !errors.Is(err, errImportNotRestored) || guest.calls != 0 || guest.imports != 1 {
+		t.Fatalf("later command: %v, ran %d commands and %d imports", err, guest.calls, guest.imports)
 	}
 }
 

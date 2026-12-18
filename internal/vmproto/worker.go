@@ -342,7 +342,14 @@ func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportRe
 		return gitjob.ImportResult{}, err
 	}
 	defer resume()
-	previousBaseline := g.baseline
+	// 最初のスナップショットの前なら、公開するパスの集合を、取り込む前の基準から
+	// 作っておく。取り込んだ後に作れなくなっても、状態を変えずに済む。
+	initial := g.published
+	if initial == nil {
+		if initial, err = gitjob.BaselinePaths(ctx, g.checkout, g.baseline, g.log); err != nil {
+			return gitjob.ImportResult{}, err
+		}
+	}
 	result, err := gitjob.ImportHostChanges(ctx, g.checkout, g.baseline, archive, gitjob.ImportOptions{Writing: writing, PatchLimit: maxPatch}, g.log)
 	if err != nil {
 		return result, err
@@ -352,16 +359,8 @@ func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportRe
 	// 作る。新しい基準には書き込んだパスが入っている。一覧があれば、無視対象でも
 	// 取り込んだ .gitignore のために無視対象になった VM のファイルは、まだホストへ
 	// 反映していないかもしれない。共有済みのファイルと同じく送り続ける。
-	if len(result.NewlyIgnored) != 0 && g.published == nil {
-		paths, err := gitjob.BaselinePaths(context.WithoutCancel(ctx), g.checkout, previousBaseline, g.log)
-		if err != nil {
-			// 取り込みは終わっている。最初のスナップショットの集合の一部を失う
-			// だけなので、取り込みは失敗させない。
-			fmt.Fprintf(g.log, "list initial snapshot paths: %v\n", err)
-		}
-		g.published = append(paths, result.NewlyIgnored...)
-	} else if len(result.NewlyIgnored) != 0 {
-		g.published = append(g.published, result.NewlyIgnored...)
+	if len(result.NewlyIgnored) != 0 {
+		g.published = append(slices.Clip(initial), result.NewlyIgnored...)
 	}
 	// 次のスナップショットに入るよう、書き込んだパスを足す。
 	// 削除したパスは、共有済みの一覧から外す。後でコマンドが同じ名前の無視対象の
@@ -896,7 +895,48 @@ func writableFiles(pid int, open map[[2]uint64]bool) error {
 			open[[2]uint64{uint64(st.Dev), st.Ino}] = true
 		}
 	}
+	// 記述子を閉じても、書き込み用の共有のメモリ割り当ては残る。
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, key := range sharedWritableMappings(maps) {
+		open[key] = true
+	}
 	return nil
+}
+
+// sharedWritableMappings は、/proc/PID/maps のうち、書き込み用の共有の割り当て
+// （「rw-s」など）のファイルを、デバイスと inode の組で返す。
+func sharedWritableMappings(maps []byte) [][2]uint64 {
+	var keys [][2]uint64
+	for _, line := range strings.Split(string(maps), "\n") {
+		// アドレス、権限、オフセット、デバイス（16 進の主:副）、inode、パス名。
+		fields := strings.Fields(line)
+		if len(fields) < 5 || len(fields[1]) != 4 || fields[1][1] != 'w' || fields[1][3] != 's' {
+			continue
+		}
+		major, minor, ok := strings.Cut(fields[3], ":")
+		if !ok {
+			continue
+		}
+		ma, err1 := strconv.ParseUint(major, 16, 32)
+		mi, err2 := strconv.ParseUint(minor, 16, 32)
+		ino, err3 := strconv.ParseUint(fields[4], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil || ino == 0 {
+			continue
+		}
+		keys = append(keys, [2]uint64{makeDev(ma, mi), ino})
+	}
+	return keys
+}
+
+// makeDev は、stat の st_dev と同じ形にデバイス番号を組み立てる。
+func makeDev(major, minor uint64) uint64 {
+	return (major&0xfffff000)<<32 | (major&0xfff)<<8 | (minor&0xffffff00)<<12 | minor&0xff
 }
 
 // fdFlags は、/proc/PID/fdinfo/FD の flags の行を読む。

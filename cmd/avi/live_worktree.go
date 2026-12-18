@@ -40,7 +40,14 @@ type liveWorktree struct {
 	keepDisk bool
 }
 
+// errImportNotRestored は、取り込みに失敗した VM が書き換えた版を戻せなかった後の
+// コマンドを断る理由。VM のチェックアウトと Git の記録が食い違っているかもしれない。
+var errImportNotRestored = errors.New("Avi stopped running VM commands because the VM could not restore its files after a failed import of the user's host changes; end the session, and Avi keeps the VM disk so the user can recover them")
+
 func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result, error) {
+	if w.keepDisk {
+		return vmproto.Result{ExitCode: -1}, errImportNotRestored
+	}
 	var before string
 	if w.mirror.HasConflicts() {
 		// 利用者がエディターで手作業で編集して、すでに解消しているかもしれない。
@@ -60,6 +67,9 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 	}
 	imported := w.importHost(importCtx)
 	cancelImport()
+	if w.keepDisk {
+		return vmproto.Result{Output: imported, ExitCode: -1}, errImportNotRestored
+	}
 	result, err := w.guest.Run(ctx, command)
 	// 持ち時間をすべて使い切ったコマンドも、編集をしているかもしれない。
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
@@ -87,7 +97,7 @@ func (w *liveWorktree) importHost(ctx context.Context) string {
 		note := fmt.Sprintf("\nAvi could not import the user's host changes into the VM before this command, and tries again before the next command: %v\n", err)
 		if errors.Is(err, vmproto.ErrImportNotRestored) {
 			w.keepDisk = true
-			note += "The VM versions that Avi could not restore remain only on the VM disk, which Avi keeps when the session ends.\n"
+			note += "The VM versions that Avi could not restore remain only on the VM disk, which Avi keeps when the session ends. Avi does not run this or later commands.\n"
 		}
 		return note + w.saveImports()
 	}

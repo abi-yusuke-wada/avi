@@ -1,6 +1,7 @@
 package gitjob
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -462,6 +463,62 @@ func TestImportHostChangesReportsNewlyIgnoredFiles(t *testing.T) {
 	if !strings.Contains(diff.String(), "b/out.log") || !strings.Contains(diff.String(), "b/kept.txt") {
 		t.Fatalf("VM patch after importing ignore rules:\n%s", diff.String())
 	}
+}
+
+// グローバルな無視規則で無視していた VM のファイルは、スナップショットと同じく
+// 送らないので、取り込んだ .gitignore が重ねて無視しても新たに無視したとしない。
+func TestImportHostChangesHonorsGlobalIgnoreRules(t *testing.T) {
+	excludes := filepath.Join(t.TempDir(), "excludes")
+	if err := os.WriteFile(excludes, []byte("*.tmp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(config, []byte("[core]\n\texcludesFile = "+excludes+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "base", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.vm, "cache.tmp", "private\n")
+	writeMirrorFile(t, f.vm, "out.tmp", "VM\n")
+	writeMirrorFile(t, f.vm, "out.log", "VM\n")
+	writeMirrorFile(t, f.repo, ".gitignore", "*.tmp\n*.log\n")
+	result, refused := f.importHost(&baseline, ImportOptions{})
+	if len(refused) != 0 || !slices.Equal(result.NewlyIgnored, []string{"out.log"}) {
+		t.Fatalf("refused %q, newly ignored %q", refused, result.NewlyIgnored)
+	}
+}
+
+// 書き込みの途中で期限を過ぎたら、残りのパスは書かずに、書いたパスを戻す。
+func TestImportHostChangesStopsWritingAfterDeadline(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "a", "base\n")
+	writeMirrorFile(t, f.repo, "b", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.repo, "a", "host\n")
+	writeMirrorFile(t, f.repo, "b", "host\n")
+	imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	var placed []string
+	importBeforePlace = func(name, _ string) {
+		placed = append(placed, name)
+		cancel()
+	}
+	defer func() { importBeforePlace = nil }()
+	_, err = ImportHostChanges(ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "restored") || !slices.Equal(placed, []string{"a"}) {
+		t.Fatalf("import: placed %q, %v", placed, err)
+	}
+	checkMirrorFile(t, f.vm, "a", "base\n")
+	checkMirrorFile(t, f.vm, "b", "base\n")
 }
 
 // ファイル名が多くても、git hash-object の引数を分けて、入力の順に ID を返す。

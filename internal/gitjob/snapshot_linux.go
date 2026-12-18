@@ -139,6 +139,24 @@ func BaselinePaths(ctx context.Context, dir, baseline string, log io.Writer) ([]
 	return strings.Split(strings.TrimSuffix(list, "\x00"), "\x00"), nil
 }
 
+// listUntracked は、無視対象でない未追跡のファイルを、git ls-files -z の出力の
+// まま返す。名前の列挙だけをさせつつ、グローバルな無視規則には従う。
+func listUntracked(ctx context.Context, root string, log io.Writer) ([]byte, error) {
+	list := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+		"ls-files", "--others", "--exclude-standard", "-z")
+	list.Dir, list.Stderr = root, log
+	for _, variable := range os.Environ() {
+		if !strings.HasPrefix(variable, "GIT_") || strings.HasPrefix(variable, "GIT_CONFIG_GLOBAL=") {
+			list.Env = append(list.Env, variable)
+		}
+	}
+	untracked, err := list.Output()
+	if err != nil {
+		return nil, fmt.Errorf("list untracked files: %w", err)
+	}
+	return untracked, nil
+}
+
 // コピーしている間に、エディターがファイルを保存することがある。その試みは
 // errHostChanged で失敗するので、少しだけやり直し、呼び出し側に一貫した
 // アーカイブを渡す。
@@ -408,18 +426,9 @@ func snapshotNames(ctx context.Context, root string, log io.Writer, excludes, pr
 	if err != nil {
 		return nil, nil, fmt.Errorf("list tracked files: %w", err)
 	}
-	// このコマンドには名前の列挙だけをさせつつ、グローバルな無視規則には従う。
-	list := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-		"ls-files", "--others", "--exclude-standard", "-z")
-	list.Dir, list.Stderr = root, log
-	for _, variable := range os.Environ() {
-		if !strings.HasPrefix(variable, "GIT_") || strings.HasPrefix(variable, "GIT_CONFIG_GLOBAL=") {
-			list.Env = append(list.Env, variable)
-		}
-	}
-	untracked, err := list.Output()
+	untracked, err := listUntracked(ctx, root, log)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list untracked files: %w", err)
+		return nil, nil, err
 	}
 	files := make(map[string]struct{})
 	for _, name := range previous {

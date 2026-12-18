@@ -1611,6 +1611,29 @@ func TestWritableFiles(t *testing.T) {
 	if !open[key(written)] || open[key(read)] {
 		t.Fatalf("writable files: written %v, read %v", open[key(written)], open[key(read)])
 	}
+
+	// 記述子を閉じても、書き込み用に共有で割り当てたファイルは数える。
+	mapped, err := os.Create(filepath.Join(dir, "mapped"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mapped.Truncate(4096); err != nil {
+		t.Fatal(err)
+	}
+	mappedKey := key(mapped)
+	region, err := syscall.Mmap(int(mapped.Fd()), 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(region)
+	mapped.Close()
+	open = make(map[[2]uint64]bool)
+	if err := writableFiles(os.Getpid(), open); err != nil {
+		t.Fatal(err)
+	}
+	if !open[mappedKey] {
+		t.Fatal("a file mapped for shared writing is not counted")
+	}
 }
 
 // 手元で削除したファイルを VM で消したら、共有済みの一覧からも外す。後のコマンドが

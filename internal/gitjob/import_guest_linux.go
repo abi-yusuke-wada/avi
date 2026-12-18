@@ -186,7 +186,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	}
 
 	// 2 回目に書き込む。書き換えるパスの VM の版は作業用のディレクトリへ退けて
-	// おき、途中で失敗したら戻す。書き込みは取り消しで止めない。
+	// おき、途中で失敗したら戻す。
 	if importBeforeApply != nil {
 		importBeforeApply()
 	}
@@ -196,6 +196,12 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		if result.Refused[i] {
 			continue
 		}
+		// 期限を過ぎたら、ここまでの書き込みを戻して終える。1 つのパスの書き込み
+		// は途中で止めない。
+		if err := ctx.Err(); err != nil {
+			applyErr = err
+			break
+		}
 		placement, err := applyImport(context.WithoutCancel(ctx), root, work, i, item)
 		applied = append(applied, placement)
 		if err != nil {
@@ -203,15 +209,17 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 			break
 		}
 	}
+	// 新たに無視対象になったファイルは、Git に記録する前に調べる。調べられなければ、
+	// Git の記録を変えずに書き込みを戻せる。
+	if applyErr == nil && untrackedBefore != nil {
+		result.NewlyIgnored, applyErr = newlyIgnored(ctx, checkout, untrackedBefore, log)
+	}
 	var next string
 	if applyErr == nil {
 		// 書き込んだ後の .gitattributes で記録し、HEAD とインデックスに入れる。
 		// 記録できなければ、取り込みもやめる。取り込んだのに記録していない版は、
 		// エージェントの git checkout などで戻ってしまう。
 		next, applyErr = recordImport(ctx, checkout, work, baseline, worktreeBefore, items, result.Refused, beforeRecords, opts.PatchLimit, &result, log)
-	}
-	if applyErr == nil && untrackedBefore != nil {
-		result.NewlyIgnored, applyErr = newlyIgnored(ctx, checkout, untrackedBefore, log)
 	}
 	if applyErr != nil {
 		result.Patch, result.PatchOmitted = nil, false
@@ -321,15 +329,15 @@ func importsFileNamed(items []importItem, refused []bool, base string) bool {
 	return false
 }
 
-// untrackedFiles は、無視対象でない未追跡のファイルを返す。入れ子のリポジトリは
-// 含めない。
+// untrackedFiles は、無視対象でない未追跡のファイルを返す。スナップショットと
+// 同じく、グローバルな無視規則にも従う。入れ子のリポジトリは含めない。
 func untrackedFiles(ctx context.Context, checkout string, log io.Writer) ([]string, error) {
-	var out bytes.Buffer
-	if err := runGit(ctx, checkout, nil, &out, log, "ls-files", "-z", "--others", "--exclude-standard"); err != nil {
+	out, err := listUntracked(ctx, checkout, log)
+	if err != nil {
 		return nil, err
 	}
 	files := []string{}
-	for _, name := range strings.Split(out.String(), "\x00") {
+	for _, name := range strings.Split(string(out), "\x00") {
 		if name != "" && !strings.HasSuffix(name, "/") {
 			files = append(files, name)
 		}
