@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +215,16 @@ func (g worktreeTestGuest) Snapshot(_ context.Context, w io.WriteCloser) (err er
 
 func (g worktreeTestGuest) Verify(_ context.Context, archive, cmd string) (vmproto.Result, error) {
 	return g.verify(archive, cmd)
+}
+
+// Import は、VM のスナップショットが固定なので、送られたパスをすべて、VM 側も
+// 変えていたものとして書き込まない。
+func (g worktreeTestGuest) Import(_ context.Context, _ string, entries int) (vmproto.ImportResult, error) {
+	refused := make([]bool, entries)
+	for i := range refused {
+		refused[i] = true
+	}
+	return vmproto.ImportResult{Refused: refused}, nil
 }
 
 // Claude がテストを書く間に、エディターが本体のファイルを変える。テストは
@@ -684,5 +696,339 @@ func TestFileDigestHonorsCancellation(t *testing.T) {
 	cancel()
 	if _, err := fileDigest(ctx, path); !errors.Is(err, context.Canceled) {
 		t.Fatalf("digest returned %v after cancellation", err)
+	}
+}
+
+// checkoutTestGuest は、本物のチェックアウトを VM の作業ツリーとして使う。
+type checkoutTestGuest struct {
+	vm, baseline string
+	run          func(vm string) vmproto.Result
+}
+
+func (g *checkoutTestGuest) Run(context.Context, string) (vmproto.Result, error) {
+	return g.run(g.vm), nil
+}
+
+func (g *checkoutTestGuest) Snapshot(ctx context.Context, w io.WriteCloser) (err error) {
+	defer func() { err = errors.Join(err, w.Close()) }()
+	archive := filepath.Join(filepath.Dir(g.vm), "snapshot.tar")
+	defer os.Remove(archive)
+	if err := gitjob.Snapshot(ctx, g.vm, archive, io.Discard); err != nil {
+		return err
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
+}
+
+func (g *checkoutTestGuest) Verify(context.Context, string, string) (vmproto.Result, error) {
+	return vmproto.Result{}, errors.New("not used")
+}
+
+func (g *checkoutTestGuest) Import(ctx context.Context, archive string, _ int) (vmproto.ImportResult, error) {
+	result, err := gitjob.ImportHostChanges(ctx, g.vm, g.baseline, archive, gitjob.ImportOptions{}, io.Discard)
+	if err != nil {
+		return vmproto.ImportResult{}, err
+	}
+	g.baseline = result.Baseline
+	return vmproto.ImportResult{Refused: result.Refused, Staged: result.Staged, Patch: result.Patch}, nil
+}
+
+// unrestoredTestGuest は、最初の取り込みに失敗し、書き換えた VM の版を戻せな
+// かったと応答する。後の取り込みは、すべてを書き込まない。
+type unrestoredTestGuest struct {
+	worktreeTestGuest
+	imports int
+}
+
+func (g *unrestoredTestGuest) Import(ctx context.Context, archive string, entries int) (vmproto.ImportResult, error) {
+	g.imports++
+	if g.imports == 1 {
+		return vmproto.ImportResult{}, errors.Join(vmproto.ErrImportNotRestored, errors.New("guest import: restoring the VM versions failed"))
+	}
+	return g.worktreeTestGuest.Import(ctx, archive, entries)
+}
+
+// 取り込みに失敗した VM が版を戻せなかったら、終了時に VM のディスクを残す。
+func TestLiveWorktreeKeepsDiskWhenImportIsNotRestored(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest := &unrestoredTestGuest{}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	// 食い違ったままの VM では、このコマンドも後のコマンドも実行しない。
+	result, err := w.Run(ctx, "first")
+	if !errors.Is(err, errImportNotRestored) || !w.keepDisk || !strings.Contains(result.Output, "remain only on the VM disk") {
+		t.Fatalf("keep disk %v, output %q, %v", w.keepDisk, result.Output, err)
+	}
+	if _, err := w.Run(ctx, "second"); !errors.Is(err, errImportNotRestored) || guest.calls != 0 || guest.imports != 1 {
+		t.Fatalf("later command: %v, ran %d commands and %d imports", err, guest.calls, guest.imports)
+	}
+	// 検証と競合の解決も断る。
+	guest.verify = func(string, string) (vmproto.Result, error) {
+		t.Fatal("verified after the VM could not restore its files")
+		return vmproto.Result{}, nil
+	}
+	if _, err := w.Verify(ctx, "true"); !errors.Is(err, errImportNotRestored) {
+		t.Fatalf("verify: %v", err)
+	}
+	if _, err := w.Resolve(ctx, "a.txt", true, "review"); !errors.Is(err, errImportNotRestored) {
+		t.Fatalf("resolve: %v", err)
+	}
+	// 終了時も、VM の作業ツリーを手元へ反映しない。
+	vm := t.TempDir()
+	fixtureGit(t, vm, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(vm, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vm, "vm-only.txt"), []byte("VM\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest.archive = filepath.Join(t.TempDir(), "vm.tar")
+	if err := gitjob.Snapshot(ctx, vm, guest.archive, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if captured, _, err := w.publishFinal(ctx); captured || err == nil || !strings.Contains(err.Error(), "did not reflect") {
+		t.Fatalf("publish final: captured %v, %v", captured, err)
+	}
+	if _, err := os.Lstat(filepath.Join(host, "vm-only.txt")); !os.IsNotExist(err) {
+		t.Fatalf("reflected the VM worktree: %v", err)
+	}
+}
+
+// VM でステージした変更のために取り込まなかったパスは、ほかの理由と分けて伝える。
+func TestImportNoteSeparatesStagedPaths(t *testing.T) {
+	changes := []gitjob.HostChange{{Path: "a", Change: "edited"}, {Path: "b", Change: "edited"}, {Path: "c", Change: "added"}}
+	note := importNote(changes, vmproto.ImportResult{Refused: []bool{false, true, true}, Staged: []bool{false, false, true}})
+	staged := strings.Index(note, "staged changes")
+	if staged < 0 || !strings.Contains(note[staged-60:], `"c"`) || !strings.Contains(note, `to "b": the VM changed`) || !strings.Contains(note, `"a" (edited)`) || !strings.Contains(note[staged:], "reports a conflict") {
+		t.Fatalf("note: %s", note)
+	}
+}
+
+// コマンドの前に、手元だけで変えたファイルを VM に取り込み、コマンドはその版を
+// 見る。VM 側も変えていたファイルは取り込まず、コマンドの後に競合として示す。
+// 利用者が手元の版を選んだら、次のコマンドの前に VM にもその版を取り込む。
+func TestLiveWorktreeImportsHostChangesBeforeCommand(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	write := func(root, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(root, name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	write(host, "a.txt", "base\n")
+	write(host, "b.txt", "base\n")
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(t.TempDir(), "vm")
+	baseline, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	guest := &checkoutTestGuest{vm: vm, baseline: baseline, run: func(vm string) vmproto.Result {
+		seen = read(vm, "a.txt")
+		write(vm, "c.txt", "VM\n")
+		return vmproto.Result{Output: "ran\n"}
+	}}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+
+	write(host, "a.txt", "host\n")
+	write(host, "b.txt", "host\n")
+	write(vm, "b.txt", "VM\n")
+	result, err := w.Run(ctx, "edit")
+	if seen != "host\n" {
+		t.Fatalf("the command saw %q, not the host version", seen)
+	}
+	if err == nil || !strings.Contains(err.Error(), `Worktree conflict in "b.txt"`) {
+		t.Fatalf("conflict on the path changed on both sides: %v", err)
+	}
+	if !strings.Contains(result.Output, `imported the user's host changes into the VM and committed them in the VM repository: "a.txt" (edited)`) ||
+		!strings.Contains(result.Output, `did not import the user's host changes to "b.txt"`) {
+		t.Fatalf("output = %q", result.Output)
+	}
+	if read(host, "a.txt") != "host\n" || read(host, "b.txt") != "host\n" || read(host, "c.txt") != "VM\n" {
+		t.Fatalf("host worktree: a %q, b %q, c %q", read(host, "a.txt"), read(host, "b.txt"), read(host, "c.txt"))
+	}
+	if patch := read(out, "host-imports.patch"); !strings.Contains(patch, "diff --git a/a.txt b/a.txt") || !strings.Contains(patch, "+host") || strings.Contains(patch, "b.txt") {
+		t.Fatalf("host-imports.patch:\n%s", patch)
+	}
+
+	if _, err := w.Resolve(ctx, "b.txt", true, w.reviewID); err != nil {
+		t.Fatal(err)
+	}
+	guest.run = func(vm string) vmproto.Result {
+		seen = read(vm, "b.txt")
+		return vmproto.Result{}
+	}
+	result, err = w.Run(ctx, "next")
+	if err != nil || !strings.Contains(result.Output, `"b.txt" (edited)`) || seen != "host\n" {
+		t.Fatalf("after keeping the host version: the command saw %q in b.txt, output %q, %v", seen, result.Output, err)
+	}
+}
+
+// host-imports.patch に書けなかった差分は、次の機会に書き直す。HEAD に記録
+// できなかったときは、コミットしたとは伝えない。
+func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	vm := filepath.Join(t.TempDir(), "vm")
+	baseline, err := gitjob.RestoreSnapshot(ctx, base, vm, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest := &checkoutTestGuest{vm: vm, baseline: baseline, run: func(string) vmproto.Result { return vmproto.Result{} }}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	// 書き込み先の空きがない。
+	patchPath := filepath.Join(out, "host-imports.patch")
+	if err := os.Symlink("/dev/full", patchPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := w.Run(ctx, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`committed them in the VM repository: "a.txt" (edited)`, "could not record the imported host changes in host-imports.patch"} {
+		if !strings.Contains(result.Output, want) {
+			t.Fatalf("output lacks %q: %q", want, result.Output)
+		}
+	}
+	if err := os.Remove(patchPath); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := w.Run(ctx, "second"); err != nil || strings.Contains(result.Output, "host-imports.patch") {
+		t.Fatalf("second run: %q, %v", result.Output, err)
+	}
+	saved, err := os.ReadFile(patchPath)
+	if err != nil || !strings.Contains(string(saved), "+host") {
+		t.Fatalf("host-imports.patch: %q, %v", saved, err)
+	}
+	// 失敗した書き込みが残したバイトは、次に書く前に切り詰める。同じ差分を
+	// 二重に書かない。
+	w.unsavedImports = []byte("pending\n")
+	if err := os.WriteFile(patchPath, append(slices.Clip(saved), "pending\npart"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.flushImports(); err != nil {
+		t.Fatal(err)
+	}
+	if patch, err := os.ReadFile(patchPath); err != nil || string(patch) != string(saved)+"pending\n" {
+		t.Fatalf("host-imports.patch after retry: %q, %v", patch, err)
+	}
+}
+
+// 取り込んだパスは、Claude が読み直せるよう、多くても省略しない。
+func TestImportNoteListsEveryImportedPath(t *testing.T) {
+	var changes []gitjob.HostChange
+	for i := range 12 {
+		changes = append(changes, gitjob.HostChange{Path: fmt.Sprintf("file-%02d", i), Change: "edited"})
+	}
+	note := importNote(changes, vmproto.ImportResult{Refused: make([]bool, len(changes))})
+	for _, c := range changes {
+		if !strings.Contains(note, strconv.Quote(c.Path)) {
+			t.Fatalf("note lacks %q: %s", c.Path, note)
+		}
+	}
+	if strings.Contains(note, "more") {
+		t.Fatalf("note shortens the list: %s", note)
+	}
+}
+
+// slowImportTestGuest は、期限が来るまで取り込みを終えない。
+type slowImportTestGuest struct {
+	worktreeTestGuest
+	ran bool
+}
+
+func (g *slowImportTestGuest) Import(ctx context.Context, _ string, _ int) (vmproto.ImportResult, error) {
+	<-ctx.Done()
+	return vmproto.ImportResult{}, ctx.Err()
+}
+
+func (g *slowImportTestGuest) Run(ctx context.Context, _ string) (vmproto.Result, error) {
+	g.ran = ctx.Err() == nil
+	return vmproto.Result{}, ctx.Err()
+}
+
+// 取り込みが終わらなくても、コマンドを実行する時間を残す。
+func TestLiveWorktreeLeavesTimeForCommandAfterSlowImport(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest := &slowImportTestGuest{worktreeTestGuest: worktreeTestGuest{archive: base}}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	result, _ := w.Run(runCtx, "true")
+	if !guest.ran || !strings.Contains(result.Output, "could not import") {
+		t.Fatalf("ran %v, output %q", guest.ran, result.Output)
 	}
 }

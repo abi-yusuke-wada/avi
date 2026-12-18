@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -1060,7 +1061,7 @@ func TestQuiesceStopsProcessesBeforeSync(t *testing.T) {
 			}
 			host, guest := net.Pipe()
 			done := make(chan error, 1)
-			go func() { done <- serveGuest(ctx, guest, io.Discard, stop) }()
+			go func() { done <- serveGuest(ctx, guest, io.Discard, guestProcesses{stop: stop}) }()
 			defer func() {
 				host.Close()
 				if err := <-done; err != nil {
@@ -1405,5 +1406,462 @@ func TestSnapshotReleasesBrokenConnectionWithoutWaitingForSave(t *testing.T) {
 	go func() { ready <- client.Ready(context.Background()) }()
 	if err := waitSnapshot(t, ready); !errors.Is(err, ErrConnectionBroken) {
 		t.Fatalf("operation after the broken snapshot: %v", err)
+	}
+}
+
+// ホストが送った手元の変更を、ゲストは作業ツリーに書き込み、次のコマンドから
+// 見えるようにする。取り込んだ差分は終了時のパッチに入れず、VM のコマンドの
+// 変更だけを入れる。
+func TestImportHostChangesBeforeCommand(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") })
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	for name, content := range map[string]string{"code.txt": "base\n", "other.txt": "base\n", "locked.txt": "base\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, repo, snapshot, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 取り込みの間はプロセスを止める。locked.txt は、止めたプロセスが書き込み用に
+	// 開いていることにする。
+	var paused, resumed atomic.Int32
+	pause := func(context.Context) (func(), func(fs.FileInfo) bool, error) {
+		paused.Add(1)
+		return func() { resumed.Add(1) }, func(info fs.FileInfo) bool {
+			return filepath.Base(info.Name()) == "locked.txt"
+		}, nil
+	}
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	guestRoot := os.Getenv("TMPDIR")
+	go func() { done <- serveGuest(ctx, guest, io.Discard, guestProcesses{pause: pause}) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	testConn := &interruptingConn{Conn: host}
+	client := NewClient(testConn)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "other.txt"), []byte("host other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	early, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || early == nil {
+		t.Fatalf("prepare import: %v, %v", early, err)
+	}
+	defer early.Close()
+
+	// ゲストが取り込むアーカイブを保存できなくても、接続は残る。
+	roots, err := filepath.Glob(filepath.Join(guestRoot, "avi-worker-*"))
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("guest roots: %v, %v", roots, err)
+	}
+	if err := os.Rename(roots[0], roots[0]+"-saved"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Import(ctx, early.Archive, len(early.Changes))
+	if err := os.Rename(roots[0]+"-saved", roots[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err == nil || errors.Is(err, ErrConnectionBroken) || !strings.Contains(err.Error(), "guest import") {
+		t.Fatalf("import without upload storage: %v", err)
+	}
+
+	// 送る途中で取り消しても、接続は残り、何も取り込まない。チャンクの途中で
+	// 取り消すよう、アーカイブの後ろを埋めて大きくする。
+	data, err := os.ReadFile(early.Archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padded := filepath.Join(t.TempDir(), "padded.tar")
+	if err := os.WriteFile(padded, append(data, make([]byte, 2*chunkSize)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	importCtx, stopImport := context.WithCancel(ctx)
+	testConn.interrupt = stopImport
+	if _, err := client.Import(importCtx, padded, len(early.Changes)); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("import interrupted during upload: %v", err)
+	}
+	stopImport()
+	if testConn.interrupt != nil {
+		t.Fatal("expected cancellation while sending the import")
+	}
+	if run, err := client.Run(ctx, "cat other.txt"); err != nil || run.Output != "base\n" {
+		t.Fatalf("command after the interrupted import: %#v, %v", run, err)
+	}
+	paused.Store(0)
+	resumed.Store(0)
+	if err := os.WriteFile(filepath.Join(repo, "other.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"code.txt", "locked.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("host edit\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	imp, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || imp == nil || len(imp.Changes) != 2 || imp.Changes[1].Path != "locked.txt" {
+		t.Fatalf("prepare import: %v, %v", imp, err)
+	}
+	defer imp.Close()
+	result, err := client.Import(ctx, imp.Archive, len(imp.Changes))
+	if err != nil || !slices.Equal(result.Refused, []bool{false, true}) || !strings.Contains(string(result.Patch), "+host edit\n") {
+		t.Fatalf("import: refused %v, patch %q, %v", result.Refused, result.Patch, err)
+	}
+	if paused.Load() != 1 || resumed.Load() != 1 {
+		t.Fatalf("paused %d times and resumed %d times", paused.Load(), resumed.Load())
+	}
+	run, err := client.Run(ctx, "cat code.txt && echo VM edit > other.txt")
+	if err != nil || run.ExitCode != 0 || run.Output != "host edit\n" {
+		t.Fatalf("command after import: %#v, %v", run, err)
+	}
+	var patch bytes.Buffer
+	if err := client.Patch(ctx, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(patch.String(), "code.txt") || !strings.Contains(patch.String(), "+VM edit\n") {
+		t.Fatalf("patch after import:\n%s", patch.String())
+	}
+}
+
+// 拒否した項目は、ヘッダーではなく本文に 1 項目 1 ビットで入れる。
+func TestRefusedEntriesRoundTrip(t *testing.T) {
+	refused := make([]bool, 7000)
+	for i := range refused {
+		refused[i] = i%3 == 0
+	}
+	bits := encodeRefused(refused)
+	if len(bits) != 875 || !slices.Equal(decodeRefused(bits, len(refused)), refused) {
+		t.Fatalf("round trip of %d entries in %d bytes failed", len(refused), len(bits))
+	}
+}
+
+// ダンプ不可で /proc/PID の所有者が root に見えるプロセスも、status のユーザーで
+// 見分ける。シグナルを送れない、ほかのユーザーのプロセスは含めない。
+func TestProcessState(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		state  byte
+		ok     bool
+	}{
+		{"Name:\tgpg-agent\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n", 'S', true},
+		{"State:\tT (stopped)\nUid:\t0\t0\t1000\t0\n", 'T', true},
+		{"State:\tR (running)\nUid:\t0\t1000\t0\t1000\n", 'R', false},
+		{"Uid:\t1000\t1000\t1000\t1000\n", 0, false},
+	} {
+		state, ok := processState([]byte(tc.status), "1000")
+		if ok != tc.ok || (ok && state != tc.state) {
+			t.Errorf("processState(%q) = %q, %v", tc.status, state, ok)
+		}
+	}
+}
+
+// 書き込み用に開いているファイルだけを数える。
+func TestWritableFiles(t *testing.T) {
+	dir := t.TempDir()
+	written, err := os.Create(filepath.Join(dir, "written"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer written.Close()
+	if err := os.WriteFile(filepath.Join(dir, "read"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read, err := os.Open(filepath.Join(dir, "read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	open := make(map[[2]uint64]bool)
+	if err := writableFiles(os.Getpid(), open); err != nil {
+		t.Fatal(err)
+	}
+	key := func(f *os.File) [2]uint64 {
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		return [2]uint64{uint64(st.Dev), st.Ino}
+	}
+	if !open[key(written)] || open[key(read)] {
+		t.Fatalf("writable files: written %v, read %v", open[key(written)], open[key(read)])
+	}
+
+	// 記述子を閉じても、書き込み用に開いて共有で割り当てたファイルは数える。
+	// 今は読み取りだけの割り当てでも、mprotect で書き込めるようにできる。
+	mapped, err := os.Create(filepath.Join(dir, "mapped"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mapped.Truncate(4096); err != nil {
+		t.Fatal(err)
+	}
+	mappedKey := key(mapped)
+	region, err := syscall.Mmap(int(mapped.Fd()), 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(region)
+	mapped.Close()
+	// 読み取り用に開いたファイルの共有の割り当ては、書き込めるようにできない。
+	if err := os.WriteFile(filepath.Join(dir, "shared-read"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sharedRead, err := os.Open(filepath.Join(dir, "shared-read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedReadKey := key(sharedRead)
+	readRegion, err := syscall.Mmap(int(sharedRead.Fd()), 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(readRegion)
+	sharedRead.Close()
+	open = make(map[[2]uint64]bool)
+	if err := writableFiles(os.Getpid(), open); err != nil {
+		t.Fatal(err)
+	}
+	if !open[mappedKey] || open[sharedReadKey] {
+		t.Fatalf("shared mappings: writable file %v, read-only file %v", open[mappedKey], open[sharedReadKey])
+	}
+}
+
+// 手元で削除したファイルを VM で消したら、共有済みの一覧からも外す。後のコマンドが
+// 同じ名前の無視対象のファイルを作っても、共有していたものとして送らない。
+func TestImportedDeletionIsNoLongerShared(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repo := t.TempDir()
+	cmd := exec.Command("git", "init", "-q")
+	cmd.Dir = repo
+	cmd.Env = append(slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") }), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, output)
+	}
+	for _, name := range []string{"shared.txt", "code.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, repo, snapshot, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["shared.txt"] != "base\n" {
+		t.Fatalf("shared file missing from the snapshot: %v", files)
+	}
+	if err := os.Remove(filepath.Join(repo, "shared.txt")); err != nil {
+		t.Fatal(err)
+	}
+	imp, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || imp == nil || len(imp.Changes) != 1 || imp.Changes[0].Change != "deleted" {
+		t.Fatalf("prepare import: %v, %v", imp, err)
+	}
+	defer imp.Close()
+	if result, err := client.Import(ctx, imp.Archive, len(imp.Changes)); err != nil || result.Refused[0] {
+		t.Fatalf("import: %#v, %v", result, err)
+	}
+	if r, err := client.Run(ctx, "echo shared.txt > .gitignore && echo private > shared.txt"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("create an ignored file: %#v, %v", r, err)
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["shared.txt"] != "" {
+		t.Fatalf("ignored file recreated after the import is in the snapshot: %v", files)
+	}
+}
+
+// ゲストが書き換えた版を戻せなかったと応答したら、ErrImportNotRestored を返す。
+// 接続はそのまま使える。
+func TestImportReportsUnrestoredVersions(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "import.tar")
+	if err := os.WriteFile(archive, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	go func() {
+		defer guest.Close()
+		_ = writeFrame(guest, frame{Operation: "ready", Version: protocolVersion}, nil)
+		request, err := readFrame(guest)
+		if err != nil {
+			return
+		}
+		if _, err := readChunks(guest, io.Discard, request.Size); err != nil {
+			return
+		}
+		_ = writeFrame(guest, frame{Operation: "import", Error: "restoring the VM versions failed", Unrestored: true}, nil)
+		if _, err := readFrame(guest); err == nil {
+			_ = writeFrame(guest, frame{Operation: "run"}, nil)
+		}
+	}()
+	client := NewClient(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Import(ctx, archive, 1); !errors.Is(err, ErrImportNotRestored) || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("import: %v", err)
+	}
+	if _, err := client.Run(ctx, "true"); err != nil {
+		t.Fatalf("command after the failed import: %v", err)
+	}
+}
+
+// 一時停止の後は、SIGSTOP を送った後に見たプロセスを、止まったのを確かめて
+// いなくても再開する。送る前から止まっていたものは再開しない。
+func TestResumeTargets(t *testing.T) {
+	initial := map[int]byte{10: 'S', 11: 'T', 12: 'D'}
+	seen := map[int]bool{10: true, 11: true, 12: true, 13: true}
+	if got := resumeTargets(initial, seen); !slices.Equal(got, []int{10, 12, 13}) {
+		t.Fatalf("resume %v", got)
+	}
+}
+
+// 取り込みの応答を待つ間に取り消すと、ゲストのエラー応答と一緒に取り消しを
+// 返す。接続はそのまま使える。
+func TestImportReportsCancellation(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "import.tar")
+	if err := os.WriteFile(archive, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	received := make(chan struct{})
+	go func() {
+		defer guest.Close()
+		_ = writeFrame(guest, frame{Operation: "ready", Version: protocolVersion}, nil)
+		request, err := readFrame(guest)
+		if err != nil {
+			return
+		}
+		if _, err := readChunks(guest, io.Discard, request.Size); err != nil {
+			return
+		}
+		close(received)
+		if cancel, err := readFrame(guest); err != nil || cancel.Operation != "cancel" {
+			return
+		}
+		_ = writeFrame(guest, frame{Operation: "import", Error: "context canceled; the VM versions were restored"}, nil)
+		if _, err := readFrame(guest); err == nil {
+			_ = writeFrame(guest, frame{Operation: "run"}, nil)
+		}
+	}()
+	client := NewClient(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	importCtx, stop := context.WithCancel(ctx)
+	go func() {
+		<-received
+		stop()
+	}()
+	if _, err := client.Import(importCtx, archive, 1); !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionBroken) {
+		t.Fatalf("import: %v", err)
+	}
+	if _, err := client.Run(ctx, "true"); err != nil {
+		t.Fatalf("command after the canceled import: %v", err)
+	}
+}
+
+// 前のコマンドが作ったまま反映していないファイルが、取り込んだ .gitignore で
+// 無視対象になっても、終了時のパッチに入れる。
+func TestImportedIgnoreRulesKeepVMFiles(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repo := t.TempDir()
+	cmd := exec.Command("git", "init", "-q")
+	cmd.Dir = repo
+	cmd.Env = append(slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") }), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, output)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, repo, snapshot, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "echo output > out.log"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("create a VM file: %#v, %v", r, err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || imp == nil {
+		t.Fatalf("prepare import: %v, %v", imp, err)
+	}
+	defer imp.Close()
+	if result, err := client.Import(ctx, imp.Archive, len(imp.Changes)); err != nil || result.Refused[0] {
+		t.Fatalf("import: %#v, %v", result, err)
+	}
+	var patch bytes.Buffer
+	if err := client.Patch(ctx, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch.String(), "b/out.log") {
+		t.Fatalf("patch lacks the VM file the imported rules ignore:\n%s", patch.String())
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["out.log"] != "output\n" {
+		t.Fatalf("snapshot lacks the VM file the imported rules ignore: %v", files)
 	}
 }

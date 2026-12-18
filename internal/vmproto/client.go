@@ -92,6 +92,82 @@ func (c *Client) Run(ctx context.Context, command string) (Result, error) {
 	return c.command(ctx, frame{Operation: "run", Command: command}, nil)
 }
 
+// ImportResult は、手元の変更を VM に取り込んだ結果。
+type ImportResult struct {
+	// Refused は、アーカイブの項目と同じ順で、VM 側も変えていたなどの理由で
+	// 書き込まなかった項目を示す。
+	Refused []bool
+	// Staged は、Refused のうち、VM でステージした変更があるために書き込まな
+	// かった項目を示す。
+	Staged []bool
+	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
+	Patch []byte
+	// PatchOmitted は、差分が大きすぎて受け取らなかったことを表す。
+	PatchOmitted bool
+}
+
+// ErrImportNotRestored は、取り込みに失敗した後、ゲストが書き換えた VM の版を
+// 元に戻せなかったことを表す。戻せなかった版は VM のディスクにだけ残る。
+var ErrImportNotRestored = errors.New("the VM could not restore the files it changed during the import")
+
+// Import は、gitjob の PrepareImport が作ったアーカイブを、ゲストの作業ツリーに
+// 書き込ませる。entries はアーカイブの項目の数。ゲストは、取り込んだ版を終了時の
+// パッチの基準に足す。応答の本文は、項目ごとに 1 ビットで書き込まなかったかを
+// 示す列、同じ形でステージした変更のために書き込まなかったかを示す列、その後の
+// 差分。アーカイブは検証と同じくチャンクで送るので、ctx が
+// 終わったら転送や取り込みを中断し、ゲストが取り込みを終えるか元に戻すのを
+// 猶予の間だけ待つ。
+func (c *Client) Import(ctx context.Context, archivePath string, entries int) (ImportResult, error) {
+	if entries <= 0 {
+		return ImportResult{}, errors.New("import archive has no entries")
+	}
+	file, size, err := openArchive(archivePath)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defer file.Close()
+	refusedSize := (entries + 7) / 8
+	var body bytes.Buffer
+	response, err := c.exchange(ctx, frame{Operation: "import", Size: size}, file, &body, 2*int64(refusedSize)+maxPatch, nil)
+	if err != nil {
+		if response.Unrestored {
+			err = errors.Join(ErrImportNotRestored, err)
+		}
+		return ImportResult{}, err
+	}
+	data := body.Bytes()
+	if len(data) < 2*refusedSize {
+		return ImportResult{}, fmt.Errorf("guest import response has %d bytes, fewer than the %d-byte lists of refused entries", len(data), 2*refusedSize)
+	}
+	result := ImportResult{
+		Refused:      decodeRefused(data[:refusedSize], entries),
+		Staged:       decodeRefused(data[refusedSize:2*refusedSize], entries),
+		PatchOmitted: response.PatchOmitted,
+	}
+	if len(data) > 2*refusedSize {
+		result.Patch = data[2*refusedSize:]
+	}
+	return result, nil
+}
+
+func encodeRefused(refused []bool) []byte {
+	bits := make([]byte, (len(refused)+7)/8)
+	for i, r := range refused {
+		if r {
+			bits[i/8] |= 1 << (i % 8)
+		}
+	}
+	return bits
+}
+
+func decodeRefused(bits []byte, entries int) []bool {
+	refused := make([]bool, entries)
+	for i := range refused {
+		refused[i] = bits[i/8]&(1<<(i%8)) != 0
+	}
+	return refused
+}
+
 // Quiesce は、ゲストに、コマンドが残したプロセスを止めさせてから、作業ツリーを
 // ディスクに書き出させる。終了時の成果物を取る前に呼び、この後はゲストで
 // コマンドを動かさないこと。stopped は、プロセスを止めきれたか。synced は、
@@ -196,7 +272,7 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 			response = f
 			return nil
 		}
-		if request.Operation == "verify" {
+		if request.Operation == "verify" || request.Operation == "import" {
 			// 取り消されたら、送信中のチャンクを送り終えてから中断の印を送る。
 			// 猶予を過ぎても書き込めなければ、接続の故障とする。
 			err := c.commandIO(ctx, func() error {
@@ -289,9 +365,9 @@ func (c *Client) exchange(ctx context.Context, request frame, body io.Reader, w 
 	})
 	if err == nil && response.Error != "" {
 		err = fmt.Errorf("guest %s: %s", request.Operation, response.Error)
-		if request.Operation == "snapshot" {
-			// 作成中に中断されると、本文のないエラー応答が返る。接続は使えるまま
-			// なので、呼び出し側が中断を見分けられるように ctx.Err() も返す。
+		if request.Operation == "snapshot" || request.Operation == "import" {
+			// 作成中や取り込み中に中断されると、本文のないエラー応答が返る。接続は
+			// 使えるままなので、呼び出し側が中断を見分けられるように ctx.Err() も返す。
 			err = errors.Join(err, ctx.Err())
 		}
 	}
