@@ -56,6 +56,10 @@ type ImportResult struct {
 	Imported []string
 	// Removed は、削除したパス。
 	Removed []string
+	// NewlyIgnored は、取り込んだ .gitignore のために無視対象になった、VM の
+	// 未追跡ファイル。共有済みのファイルと同じく、終了時のパッチとスナップショット
+	// に含め続ける。
+	NewlyIgnored []string
 	// Patch は、取り込む前の VM の版から、取り込んだ手元の版への差分。
 	Patch []byte
 	// PatchOmitted は、差分が PatchLimit を超えたので Patch を空にしたことを表す。
@@ -160,6 +164,15 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	for i, in := range beforeInputs {
 		beforeRecords = append(beforeRecords, importRecord{gitMode(beforeVersions[i].kind, beforeVersions[i].executable), objects[i], in.path})
 	}
+	// .gitignore を書き換えると、前のコマンドが残したプロセスが作ったまま、まだ
+	// ホストへ反映していないファイルが無視対象になりうる。書き込む前の未追跡の
+	// ファイルを覚えておき、後で比べる。
+	var untrackedBefore []string
+	if changesIgnoreRules(items, result.Refused) {
+		if untrackedBefore, err = untrackedFiles(ctx, checkout, log); err != nil {
+			return result, fmt.Errorf("list untracked VM files before import: %w", err)
+		}
+	}
 	// .gitattributes を書き換えると、VM で触っていないファイルの git add の結果も
 	// 変わりうる。書き込む前の作業ツリーを今の属性で記録しておき、後で比べる。
 	var worktreeBefore string
@@ -196,6 +209,9 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 		// 記録できなければ、取り込みもやめる。取り込んだのに記録していない版は、
 		// エージェントの git checkout などで戻ってしまう。
 		next, applyErr = recordImport(ctx, checkout, work, baseline, worktreeBefore, items, result.Refused, beforeRecords, opts.PatchLimit, &result, log)
+	}
+	if applyErr == nil && untrackedBefore != nil {
+		result.NewlyIgnored, applyErr = newlyIgnored(ctx, checkout, untrackedBefore, log)
 	}
 	if applyErr != nil {
 		result.Patch, result.PatchOmitted = nil, false
@@ -288,23 +304,78 @@ func recordImport(ctx context.Context, checkout, work, baseline, worktreeBefore 
 
 // changesAttributes は、取り込む項目に .gitattributes があるかを返す。
 func changesAttributes(items []importItem, refused []bool) bool {
+	return importsFileNamed(items, refused, ".gitattributes")
+}
+
+// changesIgnoreRules は、取り込む項目に .gitignore があるかを返す。
+func changesIgnoreRules(items []importItem, refused []bool) bool {
+	return importsFileNamed(items, refused, ".gitignore")
+}
+
+func importsFileNamed(items []importItem, refused []bool, base string) bool {
 	for i, item := range items {
-		if !refused[i] && path.Base(item.name) == ".gitattributes" {
+		if !refused[i] && path.Base(item.name) == base {
 			return true
 		}
 	}
 	return false
 }
 
-// worktreeTree は、終了時のパッチと同じく、baseline に今の作業ツリーを git add
-// した木を返す。
+// untrackedFiles は、無視対象でない未追跡のファイルを返す。入れ子のリポジトリは
+// 含めない。
+func untrackedFiles(ctx context.Context, checkout string, log io.Writer) ([]string, error) {
+	var out bytes.Buffer
+	if err := runGit(ctx, checkout, nil, &out, log, "ls-files", "-z", "--others", "--exclude-standard"); err != nil {
+		return nil, err
+	}
+	files := []string{}
+	for _, name := range strings.Split(out.String(), "\x00") {
+		if name != "" && !strings.HasSuffix(name, "/") {
+			files = append(files, name)
+		}
+	}
+	return files, nil
+}
+
+// newlyIgnored は、before にあった未追跡のファイルのうち、今は無視対象になって
+// いるものを返す。
+func newlyIgnored(ctx context.Context, checkout string, before []string, log io.Writer) ([]string, error) {
+	after, err := untrackedFiles(ctx, checkout, log)
+	if err != nil {
+		return nil, fmt.Errorf("list untracked VM files after import: %w", err)
+	}
+	still := make(map[string]bool, len(after))
+	for _, name := range after {
+		still[name] = true
+	}
+	root, err := os.Open(checkout)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var ignored []string
+	for _, name := range before {
+		if still[name] {
+			continue
+		}
+		if ok, err := worktreeEntry(root, name); err != nil || !ok {
+			continue // 取り込みで消したか、調べられない
+		}
+		ignored = append(ignored, name)
+	}
+	return ignored, nil
+}
+
+// worktreeTree は、baseline にあるパスについて、終了時のパッチと同じく今の
+// 作業ツリーを git add した木を返す。未追跡のファイルは加えない（入れ子の
+// リポジトリで git add --all は失敗しうる）。
 func worktreeTree(ctx context.Context, checkout, index, baseline string, log io.Writer) (string, error) {
 	env := []string{"GIT_INDEX_FILE=" + index}
 	os.Remove(index)
 	if err := runGit(ctx, checkout, env, log, log, "read-tree", baseline); err != nil {
 		return "", err
 	}
-	if err := runGit(ctx, checkout, env, log, log, "add", "--all", "--", "."); err != nil {
+	if err := runGit(ctx, checkout, env, log, log, "add", "--update", "--", "."); err != nil {
 		return "", err
 	}
 	var out bytes.Buffer

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -413,17 +414,53 @@ func TestImportHostChangesRenormalizesUntouchedFiles(t *testing.T) {
 	f.start()
 	baseline := f.vmGit("rev-parse", "HEAD")
 	writeMirrorFile(t, f.vm, "edited.txt", "one\r\nVM\r\n")
+	// コミットのない入れ子のリポジトリがあっても、比べられる。
+	if err := os.MkdirAll(filepath.Join(f.vm, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", filepath.Join(f.vm, "nested")).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	writeMirrorFile(t, f.vm, "nested/file", "nested\n")
 	writeMirrorFile(t, f.repo, ".gitattributes", "*.txt text eol=lf\n")
 	if _, refused := f.importHost(&baseline, ImportOptions{}); len(refused) != 0 {
 		t.Fatalf("refused %q", refused)
 	}
 	checkMirrorFile(t, f.vm, "untouched.txt", "one\r\ntwo\r\n")
+	// コミットのない入れ子のリポジトリがあると、終了時のパッチの git add --all は
+	// 失敗する。パッチを作る前に片付ける。
+	if err := os.RemoveAll(filepath.Join(f.vm, "nested")); err != nil {
+		t.Fatal(err)
+	}
 	var diff strings.Builder
 	if err := Diff(f.ctx, f.vm, "", baseline, &diff, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(diff.String(), "untouched.txt") || strings.Contains(diff.String(), ".gitattributes") || !strings.Contains(diff.String(), "b/edited.txt") || !strings.Contains(diff.String(), "+VM") {
 		t.Fatalf("VM patch after importing new attributes:\n%s", diff.String())
+	}
+}
+
+// 取り込んだ .gitignore のために無視対象になる VM の未追跡のファイルは、共有済みの
+// ファイルとして送り続けられるよう返す。
+func TestImportHostChangesReportsNewlyIgnoredFiles(t *testing.T) {
+	f := newMirrorFixture(t)
+	writeMirrorFile(t, f.repo, "base", "base\n")
+	f.start()
+	baseline := f.vmGit("rev-parse", "HEAD")
+	writeMirrorFile(t, f.vm, "out.log", "VM output\n")
+	writeMirrorFile(t, f.vm, "kept.txt", "VM\n")
+	writeMirrorFile(t, f.repo, ".gitignore", "*.log\n")
+	result, refused := f.importHost(&baseline, ImportOptions{})
+	if len(refused) != 0 || !slices.Equal(result.NewlyIgnored, []string{"out.log"}) {
+		t.Fatalf("refused %q, newly ignored %q", refused, result.NewlyIgnored)
+	}
+	var diff strings.Builder
+	if err := DiffKeeping(f.ctx, f.vm, "", baseline, result.NewlyIgnored, &diff, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diff.String(), "b/out.log") || !strings.Contains(diff.String(), "b/kept.txt") {
+		t.Fatalf("VM patch after importing ignore rules:\n%s", diff.String())
 	}
 }
 
@@ -596,6 +633,7 @@ func TestImportsHostVersion(t *testing.T) {
 	f := newMirrorFixture(t)
 	writeMirrorFile(t, f.repo, "tracked", "base\n")
 	writeMirrorFile(t, f.repo, ".gitignore", "*.log\n")
+	writeMirrorFile(t, f.repo, "sub/file", "base\n")
 	writeMirrorFile(t, f.repo, "kept.log", "base\n")
 	f.git("add", "-f", "kept.log")
 	f.start()
@@ -616,4 +654,7 @@ func TestImportsHostVersion(t *testing.T) {
 	f.git("rm", "--quiet", "--force", "kept.log")
 	delete(f.mirror.published, "kept.log")
 	check(map[string]bool{"kept.log": true})
+	// 手元の入れ子のリポジトリの中は送らない。
+	f.git("init", "--quiet", "--template=", "sub")
+	check(map[string]bool{"sub/file": false})
 }

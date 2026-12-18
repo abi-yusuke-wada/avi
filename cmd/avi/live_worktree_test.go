@@ -931,3 +931,49 @@ func TestImportNoteListsEveryImportedPath(t *testing.T) {
 		t.Fatalf("note shortens the list: %s", note)
 	}
 }
+
+// slowImportTestGuest は、期限が来るまで取り込みを終えない。
+type slowImportTestGuest struct {
+	worktreeTestGuest
+	ran bool
+}
+
+func (g *slowImportTestGuest) Import(ctx context.Context, _ string, _ int) (vmproto.ImportResult, error) {
+	<-ctx.Done()
+	return vmproto.ImportResult{}, ctx.Err()
+}
+
+func (g *slowImportTestGuest) Run(ctx context.Context, _ string) (vmproto.Result, error) {
+	g.ran = ctx.Err() == nil
+	return vmproto.Result{}, ctx.Err()
+}
+
+// 取り込みが終わらなくても、コマンドを実行する時間を残す。
+func TestLiveWorktreeLeavesTimeForCommandAfterSlowImport(t *testing.T) {
+	ctx := context.Background()
+	host, scratch, out := t.TempDir(), t.TempDir(), t.TempDir()
+	fixtureGit(t, host, "init", "--quiet", "--template=")
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(scratch, "base.tar")
+	if err := gitjob.Snapshot(ctx, host, base, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, host, base, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror.DirenvSearchStop = filepath.Dir(gitTopLevel(t, host))
+	if err := os.WriteFile(filepath.Join(host, "a.txt"), []byte("host\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	guest := &slowImportTestGuest{worktreeTestGuest: worktreeTestGuest{archive: base}}
+	w := liveWorktree{guest: guest, mirror: mirror, scratch: scratch, out: out}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	result, _ := w.Run(runCtx, "true")
+	if !guest.ran || !strings.Contains(result.Output, "could not import") {
+		t.Fatalf("ran %v, output %q", guest.ran, result.Output)
+	}
+}

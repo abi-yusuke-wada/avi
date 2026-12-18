@@ -52,7 +52,14 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 		// 保留したパスは、コマンドの後の反映でも伝える。
 		before = notice
 	}
-	imported := w.importHost(ctx)
+	// 取り込みに時間がかかっても、コマンドを実行する時間を残す。期限が来たら
+	// 取り込みだけをやめ、次のコマンドの前にやり直す。
+	importCtx, cancelImport := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		importCtx, cancelImport = context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/2))
+	}
+	imported := w.importHost(importCtx)
+	cancelImport()
 	result, err := w.guest.Run(ctx, command)
 	// 持ち時間をすべて使い切ったコマンドも、編集をしているかもしれない。
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)

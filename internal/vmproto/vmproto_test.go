@@ -1763,3 +1763,66 @@ func TestImportReportsCancellation(t *testing.T) {
 		t.Fatalf("command after the canceled import: %v", err)
 	}
 }
+
+// 前のコマンドが作ったまま反映していないファイルが、取り込んだ .gitignore で
+// 無視対象になっても、終了時のパッチに入れる。
+func TestImportedIgnoreRulesKeepVMFiles(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repo := t.TempDir()
+	cmd := exec.Command("git", "init", "-q")
+	cmd.Dir = repo
+	cmd.Env = append(slices.DeleteFunc(cmd.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") }), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, output)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "code.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
+	if err := gitjob.Snapshot(ctx, repo, snapshot, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := gitjob.NewMirror(ctx, repo, snapshot, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, guest, io.Discard) }()
+	defer func() {
+		host.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve guest: %v", err)
+		}
+	}()
+	client := NewClient(host)
+	if err := client.Load(ctx, snapshot, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := client.Run(ctx, "echo output > out.log"); err != nil || r.ExitCode != 0 {
+		t.Fatalf("create a VM file: %#v, %v", r, err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp, err := mirror.PrepareImport(ctx, t.TempDir())
+	if err != nil || imp == nil {
+		t.Fatalf("prepare import: %v, %v", imp, err)
+	}
+	defer imp.Close()
+	if result, err := client.Import(ctx, imp.Archive, len(imp.Changes)); err != nil || result.Refused[0] {
+		t.Fatalf("import: %#v, %v", result, err)
+	}
+	var patch bytes.Buffer
+	if err := client.Patch(ctx, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(patch.String(), "b/out.log") {
+		t.Fatalf("patch lacks the VM file the imported rules ignore:\n%s", patch.String())
+	}
+	if files := guestSnapshotFiles(t, ctx, client); files["out.log"] != "output\n" {
+		t.Fatalf("snapshot lacks the VM file the imported rules ignore: %v", files)
+	}
+}

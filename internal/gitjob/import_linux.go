@@ -177,14 +177,22 @@ func (m *Mirror) ImportsHostVersion(ctx context.Context, name string) (bool, err
 	if excludedSnapshotPath(name) || excludedFromSession(name, m.excludes) {
 		return false, nil
 	}
-	if m.published[name] {
-		return true, nil
-	}
 	root, err := os.Open(m.root)
 	if err != nil {
 		return false, err
 	}
 	defer root.Close()
+	// 手元の入れ子のリポジトリの中は、PrepareImport もスナップショットから外す。
+	parent, err := mirrorParent(root, name, false)
+	if errors.Is(err, errNestedCheckout) {
+		return false, nil
+	}
+	if err == nil && parent != root {
+		parent.Close()
+	}
+	if m.published[name] {
+		return true, nil
+	}
 	exists, err := hostEntryExists(root, name)
 	if err != nil {
 		return false, err

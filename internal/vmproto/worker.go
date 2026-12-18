@@ -342,6 +342,7 @@ func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportRe
 		return gitjob.ImportResult{}, err
 	}
 	defer resume()
+	previousBaseline := g.baseline
 	result, err := gitjob.ImportHostChanges(ctx, g.checkout, g.baseline, archive, gitjob.ImportOptions{Writing: writing, PatchLimit: maxPatch}, g.log)
 	if err != nil {
 		return result, err
@@ -349,6 +350,19 @@ func (g *guest) importHost(ctx context.Context, archive string) (gitjob.ImportRe
 	g.baseline = result.Baseline
 	// 受領済みの一覧がまだなければ、スナップショットは基準のコミットから一覧を
 	// 作る。新しい基準には書き込んだパスが入っている。一覧があれば、無視対象でも
+	// 取り込んだ .gitignore のために無視対象になった VM のファイルは、まだホストへ
+	// 反映していないかもしれない。共有済みのファイルと同じく送り続ける。
+	if len(result.NewlyIgnored) != 0 && g.published == nil {
+		paths, err := gitjob.BaselinePaths(context.WithoutCancel(ctx), g.checkout, previousBaseline, g.log)
+		if err != nil {
+			// 取り込みは終わっている。最初のスナップショットの集合の一部を失う
+			// だけなので、取り込みは失敗させない。
+			fmt.Fprintf(g.log, "list initial snapshot paths: %v\n", err)
+		}
+		g.published = append(paths, result.NewlyIgnored...)
+	} else if len(result.NewlyIgnored) != 0 {
+		g.published = append(g.published, result.NewlyIgnored...)
+	}
 	// 次のスナップショットに入るよう、書き込んだパスを足す。
 	// 削除したパスは、共有済みの一覧から外す。後でコマンドが同じ名前の無視対象の
 	// ファイルを作っても、共有していたものとして送らない。

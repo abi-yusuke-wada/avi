@@ -116,17 +116,27 @@ func (m *Mirror) SnapshotWorktree(ctx context.Context, archivePath string) (omit
 // 返すマニフェストは、書き出しに成功してから使うこと。
 func SnapshotKeeping(ctx context.Context, dir, archivePath, baseline string, log io.Writer, previous []string) ([]string, error) {
 	if previous == nil {
-		list, err := gitOutput(ctx, dir, log, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", baseline)
-		if err != nil {
-			return nil, fmt.Errorf("list initial snapshot paths: %w", err)
-		}
-		if list != "" {
-			previous = strings.Split(strings.TrimSuffix(list, "\x00"), "\x00")
+		var err error
+		if previous, err = BaselinePaths(ctx, dir, baseline, log); err != nil {
+			return nil, err
 		}
 	}
 	// VM の中のサブモジュールや入れ子のリポジトリは、そのパスだけを保留し、
 	// ほかの変更は送る。
 	return writeSnapshot(ctx, dir, archivePath, log, previous, nil, holdNested)
+}
+
+// BaselinePaths は、baseline のファイルのパスを返す。SnapshotKeeping に最初に
+// nil を渡したときに公開するパスの集合と同じ。
+func BaselinePaths(ctx context.Context, dir, baseline string, log io.Writer) ([]string, error) {
+	list, err := gitOutput(ctx, dir, log, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", baseline)
+	if err != nil {
+		return nil, fmt.Errorf("list initial snapshot paths: %w", err)
+	}
+	if list == "" {
+		return nil, nil
+	}
+	return strings.Split(strings.TrimSuffix(list, "\x00"), "\x00"), nil
 }
 
 // コピーしている間に、エディターがファイルを保存することがある。その試みは
