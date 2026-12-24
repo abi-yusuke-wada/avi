@@ -14,8 +14,14 @@ import (
 )
 
 // DiffKeeping は Diff と同じだが、keep のうち作業ツリーに今もあるファイルを、
-// 無視対象になっていても差分に含める。
+// 無視対象になっていても差分に含める。取り込みで進めた基準と同じ版になるよう、
+// リポジトリに設定された外部のフィルターは動かさない。
 func DiffKeeping(ctx context.Context, workdir, gitDir, commit string, keep []string, patch, log io.Writer) error {
+	filters, err := disabledFilters(ctx, workdir, repositoryEnv(workdir, gitDir), log)
+	if err != nil {
+		return fmt.Errorf("read Git filters: %w", err)
+	}
+	ctx = withGitConfig(ctx, filters)
 	return diff(ctx, workdir, gitDir, commit, patch, log, func(_ string, env []string) error {
 		return forceAdd(ctx, workdir, env, keep, log)
 	})

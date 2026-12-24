@@ -114,7 +114,7 @@ func ImportHostChanges(ctx context.Context, checkout, baseline, archivePath stri
 	// ほかのプロセスを止めている間に、チェックアウトを書き換えられないように
 	// する。インデックスを書く Git のコマンドも、作業ツリーを読み直すときに
 	// フィルターを動かすので、取り込みのすべての Git のコマンドに設定を渡す。
-	filters, err := disabledFilters(ctx, checkout, log)
+	filters, err := disabledFilters(ctx, checkout, nil, log)
 	if err != nil {
 		return result, fmt.Errorf("read VM Git filters: %w", err)
 	}
@@ -323,9 +323,9 @@ func recordImport(ctx context.Context, checkout, work, baseline, worktreeBefore 
 // disabledFilters は、チェックアウトのリポジトリの設定にある外部のフィルター
 // （filter.<名前>.clean など）を、すべて無効にする設定を返す。改行の正規化など、
 // Git の組み込みの変換は残る。
-func disabledFilters(ctx context.Context, checkout string, log io.Writer) ([][2]string, error) {
+func disabledFilters(ctx context.Context, checkout string, env []string, log io.Writer) ([][2]string, error) {
 	var out bytes.Buffer
-	err := runGit(ctx, checkout, nil, &out, log, "config", "--name-only", "-z", "--get-regexp", `^filter\.`)
+	err := runGit(ctx, checkout, env, &out, log, "config", "--name-only", "-z", "--get-regexp", `^filter\.`)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil // 設定がない
@@ -1100,6 +1100,13 @@ func protectImport(ctx context.Context, checkout, baseline string, records []imp
 	if err != nil {
 		return fmt.Errorf("find the VM HEAD: %w", err)
 	}
+	// ここまでに期限を過ぎたら、HEAD もインデックスも変えずにやめる。更新を始めたら
+	// 期限で止めない。止めた Git が更新を済ませていたかわからず、作業ツリーだけを
+	// 戻して Git の記録と食い違わせてしまう。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	update := context.WithoutCancel(ctx)
 	commit := ""
 	if tree != headTree {
 		if commit, err = gitOutput(ctx, checkout, log,
@@ -1107,15 +1114,15 @@ func protectImport(ctx context.Context, checkout, baseline string, records []imp
 			"commit-tree", tree, "-p", head, "-m", "Avi: import host changes"); err != nil {
 			return fmt.Errorf("commit imported host changes in the VM: %w", err)
 		}
-		if err := runGit(ctx, checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
+		if err := runGit(update, checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
 			"update-ref", "-m", "Avi: import host changes", "HEAD", commit, head); err != nil {
 			return fmt.Errorf("commit imported host changes in the VM: %w", err)
 		}
 	}
-	if err := runGitInput(ctx, checkout, nil, indexInfo(records), log, log, "update-index", "-z", "--index-info"); err != nil {
+	if err := runGitInput(update, checkout, nil, indexInfo(records), log, log, "update-index", "-z", "--index-info"); err != nil {
 		err = fmt.Errorf("record imported host changes in the VM index: %w", err)
 		if commit != "" {
-			if undo := runGit(context.WithoutCancel(ctx), checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
+			if undo := runGit(update, checkout, nil, log, log, "-c", "user.name=Avi", "-c", "user.email=avi@example.invalid",
 				"update-ref", "-m", "Avi: undo import commit", "HEAD", head, commit); undo != nil {
 				// HEAD とインデックスが食い違ったまま残る。
 				err = errors.Join(err, fmt.Errorf("%w: restore the VM HEAD: %v", ErrImportNotRestored, undo))

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func (f *mirrorFixture) vmGit(args ...string) string {
@@ -521,6 +522,71 @@ func TestImportHostChangesStopsWritingAfterDeadline(t *testing.T) {
 	checkMirrorFile(t, f.vm, "b", "base\n")
 }
 
+// HEAD やインデックスを更新した後、Git が終わる前に期限を過ぎても、更新を途中で
+// 止めない。作業ツリーだけを戻して、Git の記録と食い違わせない。
+func TestImportHostChangesFinishesGitUpdateAfterDeadline(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, pattern := range map[string]string{
+		"HEAD":  `*" update-ref "*" HEAD "*`,
+		"index": `*" update-index -z --index-info "`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			writeMirrorFile(t, f.repo, "a", "base\n")
+			f.start()
+			baseline := f.vmGit("rev-parse", "HEAD")
+			writeMirrorFile(t, f.repo, "a", "host\n")
+			imp, err := f.mirror.PrepareImport(f.ctx, f.scratch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer imp.Close()
+			// 一時インデックスではなく、VM のインデックスと HEAD を更新する Git だけ、
+			// 更新した後に知らせて、終わるのを遅らせる。
+			bin := t.TempDir()
+			updated := filepath.Join(bin, "updated")
+			script := fmt.Sprintf(`#!/bin/sh
+%q "$@" || exit
+[ -z "$GIT_INDEX_FILE" ] || exit 0
+case " $* " in
+%s) : >%q; sleep 1 ;;
+esac
+`, realGit, pattern, updated)
+			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			go func() {
+				for ctx.Err() == nil {
+					if _, err := os.Stat(updated); err == nil {
+						cancel()
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+			result, err := ImportHostChanges(ctx, f.vm, baseline, imp.Archive, ImportOptions{}, io.Discard)
+			if ctx.Err() == nil {
+				t.Fatal("the Git update did not run")
+			}
+			if err != nil || !slices.Equal(result.Imported, []string{"a"}) {
+				t.Fatalf("import: imported %q, %v; HEAD has %q", result.Imported, err, f.vmGit("show", "HEAD:a"))
+			}
+			checkMirrorFile(t, f.vm, "a", "host\n")
+			if got := f.vmGit("show", "HEAD:a"); got != "host" {
+				t.Fatalf("HEAD has %q", got)
+			}
+			if status := f.vmGit("status", "--porcelain"); status != "" {
+				t.Fatalf("VM git status: %q", status)
+			}
+		})
+	}
+}
+
 // VM のリポジトリに設定された外部のフィルターは、取り込みの間は動かさない。
 func TestImportHostChangesDoesNotRunVMFilters(t *testing.T) {
 	f := newMirrorFixture(t)
@@ -547,6 +613,18 @@ func TestImportHostChangesDoesNotRunVMFilters(t *testing.T) {
 	}
 	if got := f.vmGit("cat-file", "-p", "HEAD:f.txt"); got != "host" {
 		t.Fatalf("HEAD has %q", got)
+	}
+	// 終了時のパッチも同じ設定で記録するので、触っていないファイルは入らない。
+	f.vmGit("config", "filter.agent.clean", "tr a-z A-Z")
+	if err := os.Chtimes(filepath.Join(f.vm, "f.txt"), time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	var diff strings.Builder
+	if err := DiffKeeping(f.ctx, f.vm, "", baseline, nil, &diff, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if diff.String() != "" {
+		t.Fatalf("VM patch after import:\n%s", diff.String())
 	}
 }
 
