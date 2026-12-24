@@ -968,6 +968,15 @@ func TestLiveWorktreeRetriesUnsavedImportPatch(t *testing.T) {
 	if patch, err := os.ReadFile(patchPath); err != nil || string(patch) != string(saved)+"pending\n" {
 		t.Fatalf("host-imports.patch after retry: %q, %v", patch, err)
 	}
+	// 手元の変更を調べられなくても、書けていない差分は書き直す。
+	w.unsavedImports = []byte("later\n")
+	w.scratch = filepath.Join(scratch, "missing")
+	if note := w.importHost(ctx); !strings.Contains(note, "could not check the host worktree") {
+		t.Fatalf("import without a scratch directory: %q", note)
+	}
+	if patch, err := os.ReadFile(patchPath); err != nil || string(patch) != string(saved)+"pending\nlater\n" {
+		t.Fatalf("host-imports.patch after a failed host check: %q, %v", patch, err)
+	}
 }
 
 // 取り込んだパスは、Claude が読み直せるよう、多くても省略しない。

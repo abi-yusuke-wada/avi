@@ -338,7 +338,7 @@ func disabledFilters(ctx context.Context, checkout string, env []string, log io.
 	for _, key := range strings.Split(out.String(), "\x00") {
 		name, ok := strings.CutPrefix(key, "filter.")
 		i := strings.LastIndexByte(name, '.')
-		if !ok || i <= 0 || seen[name[:i]] {
+		if !ok || i < 0 || seen[name[:i]] {
 			continue
 		}
 		name = name[:i]

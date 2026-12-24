@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1577,6 +1578,83 @@ func TestProcessState(t *testing.T) {
 		if ok != tc.ok || (ok && state != tc.state) {
 			t.Errorf("processState(%q) = %q, %v", tc.status, state, ok)
 		}
+	}
+}
+
+// init は、TestExitedLeader が起動したプロセスで、書き込み用のファイルを開いたまま
+// 最初のスレッドだけを終わらせる。最初のスレッドで動くのは init の間だけ。
+func init() {
+	path := os.Getenv("AVI_TEST_EXITED_LEADER")
+	if path == "" {
+		return
+	}
+	runtime.LockOSThread()
+	file, err := os.Create(path)
+	if err != nil {
+		panic(err)
+	}
+	go func() {
+		io.Copy(io.Discard, os.Stdin)
+		file.Close()
+		os.Exit(0)
+	}()
+	syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0)
+}
+
+// 最初のスレッドだけが終わり、ゾンビに見えるプロセスも、動いているものとして
+// 扱い、書き込み用に開いているファイルを数える。
+func TestExitedLeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "written")
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AVI_TEST_EXITED_LEADER="+path)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	pid := cmd.Process.Pid
+	wait := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	wait("the first thread to exit", func() bool {
+		status, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		state, _ := processState(status, "")
+		return state == 'Z'
+	})
+	state := func() byte {
+		states, err := ownProcessStates()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return states[pid]
+	}
+	if got := state(); got == 'Z' || got == 0 || stoppedState(got) {
+		t.Fatalf("state of the running process: %q", got)
+	}
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	wait("the process to stop", func() bool { return stoppedState(state()) })
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	open := make(map[[2]uint64]bool)
+	if err := writableFiles(pid, open); err != nil || !open[[2]uint64{uint64(st.Dev), st.Ino}] {
+		t.Fatalf("the open file is not counted: %v, %v", open, err)
 	}
 }
 

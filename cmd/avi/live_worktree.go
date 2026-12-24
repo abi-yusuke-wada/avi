@@ -89,7 +89,7 @@ func (w *liveWorktree) Run(ctx context.Context, command string) (vmproto.Result,
 func (w *liveWorktree) importHost(ctx context.Context) string {
 	imp, err := w.mirror.PrepareImport(ctx, w.scratch)
 	if err != nil {
-		return fmt.Sprintf("\nAvi could not check the host worktree for changes to import into the VM before this command: %v\n", err)
+		return fmt.Sprintf("\nAvi could not check the host worktree for changes to import into the VM before this command: %v\n", err) + w.saveImports()
 	}
 	if imp == nil {
 		return w.saveImports()

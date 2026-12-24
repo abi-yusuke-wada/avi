@@ -858,7 +858,13 @@ func stoppedState(state byte) bool {
 // 開いているファイルを隠す。そうしたプロセスがあれば、書き込み中のファイルが
 // ないとは言えないので、エラーを返す。
 func writableFiles(pid int, open map[[2]uint64]bool) error {
-	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	// 最初のスレッドだけが終わったプロセスの /proc/PID/fd は読めないので、生きて
+	// いるスレッドから調べる。
+	thread, _ := liveThread(pid)
+	if thread == "" {
+		return nil // 調べている間に終わった
+	}
+	dir := thread + "/fd"
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil // 調べている間に終わった
@@ -867,7 +873,7 @@ func writableFiles(pid int, open map[[2]uint64]bool) error {
 		return err
 	}
 	for _, entry := range entries {
-		info, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%s", pid, entry.Name()))
+		info, err := os.ReadFile(thread + "/fdinfo/" + entry.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // 調べている間に閉じた
 		}
@@ -896,7 +902,7 @@ func writableFiles(pid int, open map[[2]uint64]bool) error {
 		}
 	}
 	// 記述子を閉じても、書き込み用の共有のメモリ割り当ては残る。
-	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps", pid))
+	maps, err := os.ReadFile(thread + "/smaps")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -1006,10 +1012,42 @@ func ownProcessStates() (map[int]byte, error) {
 			continue // 調べている間に消えた
 		}
 		if state, ok := processState(status, uid); ok {
+			// 最初のスレッドだけが終わったプロセスもゾンビに見える。ほかの
+			// スレッドが生きていれば、その状態にする。
+			if state == 'Z' {
+				if thread, live := liveThread(pid); thread != "" {
+					state = live
+				}
+			}
 			states[pid] = state
 		}
 	}
 	return states, nil
+}
+
+// liveThread は、プロセス pid の終わっていないスレッドの /proc のディレクトリと状態を
+// 返す。止まっていないスレッドがあれば、それを選ぶ。なければ dir は空。
+func liveThread(pid int) (dir string, state byte) {
+	tasks := fmt.Sprintf("/proc/%d/task", pid)
+	entries, err := os.ReadDir(tasks)
+	if err != nil {
+		return "", 0
+	}
+	for _, entry := range entries {
+		status, err := os.ReadFile(filepath.Join(tasks, entry.Name(), "status"))
+		if err != nil {
+			continue
+		}
+		current, _ := processState(status, "")
+		if current == 0 || current == 'Z' || current == 'X' {
+			continue
+		}
+		dir, state = filepath.Join(tasks, entry.Name()), current
+		if !stoppedState(state) {
+			break
+		}
+	}
+	return dir, state
 }
 
 // processState は、/proc/PID/status から、プロセスの状態を読む。実ユーザーも
