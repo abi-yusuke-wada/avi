@@ -117,14 +117,14 @@ func vmToolRequest(ctx context.Context, request mcpRequest, runner vmToolRunner,
 		return map[string]any{"tools": []map[string]any{
 			{
 				"name": "run", "inputSchema": commandSchema,
-				"description": "Run a shell command at the repository root in the persistent Avi VM. Each call gets a fresh shell. Completed file changes are reflected in the working tree after each command; conflicts are reported.",
+				"description": "Run a shell command at the repository root in the persistent Avi VM. Each call gets a fresh shell. Before the command, Avi imports the user's host edits into the VM where it can, and the result lists the imported paths and conflicting or otherwise refused ones. Completed file changes are reflected in the working tree after each command; conflicts are reported.",
 			},
 			{
 				"name": "verify", "inputSchema": commandSchema,
 				"description": "Run tests in a temporary VM checkout of the current host working tree, including the user's edits. An empty command checks for file conflicts only.",
 			},
 			{
-				"name": "resolve", "description": "Resolve one reported conflict using the host or VM version explicitly chosen by the user. Keeping the host version leaves the active VM unchanged.",
+				"name": "resolve", "description": "Resolve one reported conflict using the host or VM version explicitly chosen by the user. Avi tries to import a kept host version into the VM before the next command. The VM keeps its own version if the session excludes the path, or if the path is ignored by Git on the host and was not shared; the result says so.",
 				"inputSchema": map[string]any{
 					"type": "object", "properties": map[string]any{
 						"path":   map[string]string{"type": "string", "description": "Conflicting path relative to the repository root"},
